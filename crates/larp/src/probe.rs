@@ -121,8 +121,49 @@ fn pokes() {
     });
 }
 
+/// Diagnostics only: `LARP_DUMP=rva:len@seconds,...` logs that many bytes of the game's image (as 8-byte words)
+/// that many seconds after start, plus the 16 bytes each word that looks like an address points at.
+fn dumps() {
+    let Ok(list) = std::env::var("LARP_DUMP") else { return };
+    let game = place::game();
+    let parsed: Vec<(usize, usize, f64)> = list
+        .split(',')
+        .filter_map(|p| {
+            let (at, rest) = p.split_once(':')?;
+            let (len, when) = rest.split_once('@')?;
+            Some((game + usize::from_str_radix(at.trim().trim_start_matches("0x"), 16).ok()?, usize::from_str_radix(len.trim().trim_start_matches("0x"), 16).ok()?, when.trim().parse().ok()?))
+        })
+        .collect();
+    let _ = std::thread::Builder::new().name("larp dump".into()).spawn(move || {
+        let start = std::time::Instant::now();
+        let word = |at: usize| {
+            let mut v = 0usize;
+            // SAFETY: a checked read.
+            let ok = unsafe { ReadProcessMemory(-1, at, &mut v as *mut usize as *mut u8, 8, std::ptr::null_mut()) } != 0;
+            ok.then_some(v)
+        };
+        for (at, len, when) in parsed {
+            let left = when - start.elapsed().as_secs_f64();
+            if left > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(left));
+            }
+            let mut lines = Vec::new();
+            for off in (0..len).step_by(8) {
+                let Some(v) = word(at + off) else { break };
+                let pointed = (v > 0x10000 && v % 4 == 0).then(|| (word(v), word(v + 8))).filter(|(a, _)| a.is_some());
+                lines.push(match pointed {
+                    Some((a, b)) => format!("  +{off:#05x} {v:#018x} -> {:#x} {:#x}", a.unwrap_or(0), b.unwrap_or(0)),
+                    None => format!("  +{off:#05x} {v:#018x}"),
+                });
+            }
+            log::line(&format!("probe: dump of {}:\n{}", place::name(at), lines.join("\n")));
+        }
+    });
+}
+
 pub fn install() {
     pokes();
+    dumps();
     let Ok(list) = std::env::var("LARP_BREAK") else { return };
     let game = place::game();
     let hex = |s: &str| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok();

@@ -11,7 +11,7 @@ LarpEngine doesn't emulate the console. The game's own x64 code runs natively on
 - **In-place patches.** The few AMD-only CPU instructions the PC may lack (`clzero`, `monitorx`/`mwaitx`) are patched to equivalents.
 - **Each hooked call becomes a PC call:**
   - **Graphics:** the console's D3D12 extensions on PC D3D12 (queues, fences, page mappings, descriptor heaps, presenting through DXGI). The game's RDNA shaders are translated to DXIL ahead of time by our own shader compiler and stored in a pipeline pack.
-  - **Memory:** unified memory and physical-page mappings on PC memory and D3D12 tiled resources, with CPU copies kept in step with video memory.
+  - **Memory:** no unified-memory emulation. The game's allocations become ordinary PC memory: what the CPU uses lives in system RAM, what the GPU uses lives in D3D12 heaps in video memory, and its physical-page mappings become D3D12 tiled-resource mappings. Where the CPU also touches GPU pages, it gets a RAM copy kept in step.
   - **Textures:** Xbox tiling and BCPack compression decoded into PC layouts.
   - **Storage:** DirectStorage requests answered from the game's files.
   - **Audio and video:** the console audio processor, Opus and Bink, played through the PC mixer.

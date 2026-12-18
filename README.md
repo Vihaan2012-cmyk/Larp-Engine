@@ -1,12 +1,26 @@
 # LarpEngine
 
-LarpEngine runs a legally dumped Xbox Series copy of GTA VI on a Windows PC. It's a set of DLLs that sit beside the game executable and answer its Xbox calls the PC way, so the game behaves like a PC game. It isn't an emulator: the game's own x64 code runs natively.
+Hooking all Xbox calls for graphics, memory, textures, audio and more, and converting them to PC calls, so Xbox console games run on PC.
 
-- **Graphics:** the console's D3D12 extensions on PC D3D12, with the game's RDNA shaders translated to DXIL ahead of time.
-- **Memory:** the console's unified memory and physical-page mappings on PC memory and tiled resources.
-- **Other systems:** DirectStorage, Bink video, audio (Opus and the console APU), input and the Xbox runtime services, all mapped to their PC counterparts.
+## Our method: hooking, not emulation
 
-**Status:** early. The game boots, loads and renders its boot screen at a high frame rate, but stops before the intro movie and menus.
+LarpEngine doesn't emulate the console. The game's own x64 code runs natively on the PC CPU. We hook every place where it talks to the Xbox, and answer each call the PC way, so the game behaves as if it were a PC game.
+
+- **Xbox DLLs replaced.** Small forwarder DLLs carrying the Xbox system DLLs' names (`d3d12_xs`, `xgameruntime`, `xmem`, DirectStorage, Bink, audio, …) sit beside the game and forward everything to `larp.dll`.
+- **Import hooks.** The game's import table is patched where it calls Windows directly (file reads, `VirtualAlloc`/`VirtualFree`, `LoadLibrary`, …), so those calls go through us first.
+- **In-place patches.** The few AMD-only CPU instructions the PC may lack (`clzero`, `monitorx`/`mwaitx`) are patched to equivalents.
+- **Each hooked call becomes a PC call:**
+  - **Graphics:** the console's D3D12 extensions on PC D3D12 (queues, fences, page mappings, descriptor heaps, presenting through DXGI). The game's RDNA shaders are translated to DXIL ahead of time by our own shader compiler and stored in a pipeline pack.
+  - **Memory:** unified memory and physical-page mappings on PC memory and D3D12 tiled resources, with CPU copies kept in step with video memory.
+  - **Textures:** Xbox tiling and BCPack compression decoded into PC layouts.
+  - **Storage:** DirectStorage requests answered from the game's files.
+  - **Audio and video:** the console audio processor, Opus and Bink, played through the PC mixer.
+  - **Input, network and runtime services:** controller input, user sign-in, saves, packages and tasks, answered locally.
+- **How we debug.** Statically, on the game binary: disassembly, cross-references and a decompile. Plus our own in-process tools: unwound thread dumps, GPU timing, frame captures, and hardware-breakpoint probes (`LARP_BREAK`) that show exactly which game code runs.
+
+## Status
+
+Early. GTA VI boots, loads and renders its boot screen at a high frame rate, but stops before the intro movie and menus.
 
 You need your own copy of the game. This repository contains no game files, nothing extracted or decompiled from them, and none of the Xbox GDK's headers.
 
@@ -15,7 +29,7 @@ You need your own copy of the game. This repository contains no game files, noth
 - `crates/`: one Rust crate per subsystem (`graphics`, `memory`, `storage`, `movies`, `audio`, `runtime`, `shader-compiler`, `pipelines`, …). `larp` builds `larp.dll` and the forwarder DLLs.
 - `tools/`: table generators and build helpers.
 - `docs/`: design notes.
-- `out/scratch/`: run scripts and the static-analysis helpers used to study the game binary.
+- `out/scratch/`: run scripts and the static-analysis helpers used on the game binary.
 
 ## Building
 

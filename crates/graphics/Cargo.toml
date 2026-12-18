@@ -1,0 +1,13 @@
+[package]
+name = "graphics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base = { path = "../base" }
+memory = { path = "../memory" }
+pipelines = { path = "../pipelines" }
+shader-compiler = { path = "../shader-compiler" }
+textures = { path = "../textures" }
+windows.workspace = true

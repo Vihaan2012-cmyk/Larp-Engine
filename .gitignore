@@ -1,0 +1,22 @@
+# Build output
+/target/
+
+# The game, and everything made from its files (never published)
+/GTA6.Xbox.v1.0.2.1/
+/decomp/
+/recorded/
+/*.dxil
+/out/*
+!/out/scratch/
+/out/scratch/*
+!/out/scratch/*.sh
+!/out/scratch/decomp/
+/out/scratch/decomp/*
+!/out/scratch/decomp/*.py
+crates/bcpack/src/testdata/vectors.bin
+
+# Made from the Xbox GDK's headers (not ours to publish)
+crates/graphics/signatures.txt
+
+# Local tool state
+/.claude/

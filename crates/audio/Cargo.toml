@@ -1,0 +1,11 @@
+[package]
+name = "audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+audiopus_sys = { version = "0.2", features = ["static"] }
+base = { path = "../base" }
+memmap2.workspace = true

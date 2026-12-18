@@ -1,0 +1,20 @@
+[package]
+name = "larp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+audio = { path = "../audio" }
+base = { path = "../base" }
+graphics = { path = "../graphics" }
+input = { path = "../input" }
+memory = { path = "../memory" }
+movies = { path = "../movies" }
+network = { path = "../network" }
+runtime = { path = "../runtime" }
+storage = { path = "../storage" }
+windows.workspace = true

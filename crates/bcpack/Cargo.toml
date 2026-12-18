@@ -1,0 +1,12 @@
+[package]
+name = "bcpack"
+edition = "2024"
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "1"
+
+[features]
+# Test-stream builder (rANS encoder and lane interleaver), for tests and external cross-checks.
+testing = []

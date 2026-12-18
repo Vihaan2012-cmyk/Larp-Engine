@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+memmap2 = "0.9"
+mimalloc = { version = "0.1.48", default-features = false }
+rayon = "1.12"
+roxmltree = "0.21"
+
+# Day to day: our code unoptimised for fast rebuilds, dependencies optimised so tools stay usable.
+[profile.dev]
+opt-level = 0
+debug = true
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.test]
+inherits = "dev"
+
+# Tools and game runs while developing: fully optimised, quick to rebuild, readable stack traces.
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+codegen-units = 16
+incremental = true
+lto = false
+
+[profile.release.build-override]
+opt-level = 3
+
+# Profiling: release code with full debug info for the profiler.
+[profile.profiling]
+inherits = "release"
+debug = true
+
+[profile.bench]
+inherits = "release"
+
+# What players run: whole-program optimised, no debug info.
+[profile.dist]
+inherits = "release"
+codegen-units = 1
+incremental = false
+lto = "fat"
+debug = false
+strip = "symbols"

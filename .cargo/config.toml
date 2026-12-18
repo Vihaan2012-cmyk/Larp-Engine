@@ -1,0 +1,5 @@
+
+# libopus (audio) builds with CMake: Ninja, and the policy level its old CMakeLists needs.
+[env]
+CMAKE_GENERATOR = "Ninja"
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

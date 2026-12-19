@@ -207,10 +207,10 @@ unsafe extern "system" {
 
 /// The keys held now (none while unfocused), at most `max`.
 pub fn keys(max: usize) -> Vec<Key> {
+    let mut out = scripted();
     if !crate::pad::focused() {
-        return Vec::new();
+        return out;
     }
-    let mut out = Vec::new();
     for vk in 0x08u8..=0xFE {
         // Mouse buttons are the mouse's.
         if matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06) {
@@ -229,4 +229,31 @@ pub fn keys(max: usize) -> Vec<Key> {
         }
     }
     out
+}
+
+/// Test runs (`LARP_KEYS=0x28@64,0x0D@66`): each virtual key held for a fifth of a second at that many seconds
+/// after start, focused or not.
+fn scripted() -> Vec<Key> {
+    static PRESSES: std::sync::OnceLock<Vec<(u8, f64)>> = std::sync::OnceLock::new();
+    let presses = PRESSES.get_or_init(|| {
+        std::env::var("LARP_KEYS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|p| {
+                let (vk, at) = p.trim().split_once('@')?;
+                Some((u8::from_str_radix(vk.trim_start_matches("0x"), 16).ok()?, at.parse().ok()?))
+            })
+            .collect()
+    });
+    let now = base::log::since_start().as_secs_f64();
+    presses
+        .iter()
+        .filter(|&&(_, at)| now >= at && now < at + 0.2)
+        .map(|&(vk, _)| {
+            base::log::once(&format!("key {vk} {now:.0}"), &format!("input: scripted key {vk:#x} read by the game"));
+            // SAFETY: plain queries.
+            let (scan_code, code_point) = unsafe { (MapVirtualKeyW(vk as u32, 0), MapVirtualKeyW(vk as u32, 2) & 0xFFFF) };
+            Key { scan_code, code_point, virtual_key: vk, dead: false }
+        })
+        .collect()
 }

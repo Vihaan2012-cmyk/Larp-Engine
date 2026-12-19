@@ -131,6 +131,14 @@ impl Desc {
     /// With `dynamic_bias` (the driver can set depth bias at draw time), pipelines that differ only in depth
     /// bias are one pipeline.
     pub fn new(record: &Record, vs: Option<Arc<Vec<u8>>>, ps: Option<Arc<Vec<u8>>>, ms: Option<Arc<Vec<u8>>>, dynamic_bias: bool) -> Result<Self, String> {
+        Self::linked(record, vs, ps, ms, dynamic_bias, &[])
+    }
+
+    /// `new`, each vertex register given the game's element of the semantic the console program declares for
+    /// it (`semantics`: register, name, index from its ISG1): the program's registers follow its own declared
+    /// order, which need not be the input layout's. A register without one takes the layout's element of its
+    /// number.
+    pub fn linked(record: &Record, vs: Option<Arc<Vec<u8>>>, ps: Option<Arc<Vec<u8>>>, ms: Option<Arc<Vec<u8>>>, dynamic_bias: bool, semantics: &[(u32, String, u32)]) -> Result<Self, String> {
         let mut state = record.state.clone();
         let rect = state.topology.0 == RECT && ms.is_none();
         normalize(&mut state, ms.is_some());
@@ -143,7 +151,11 @@ impl Desc {
         let mut inputs = Vec::new();
         if let Some(vs) = &vs {
             for r in attributes(vs) {
-                let e = state.inputs.get(r as usize).ok_or_else(|| format!("vertex register {r} has no element"))?;
+                let named = semantics
+                    .iter()
+                    .find(|(reg, _, _)| *reg == r)
+                    .and_then(|(_, name, index)| state.inputs.iter().find(|e| e.name.eq_ignore_ascii_case(name) && e.index == *index));
+                let e = named.or_else(|| state.inputs.get(r as usize)).ok_or_else(|| format!("vertex register {r} has no element"))?;
                 inputs.push((r, e.clone()));
             }
         }

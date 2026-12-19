@@ -30,7 +30,10 @@ pub fn describe<'s>(programs: &Programs, shader: &dyn Fn(u64) -> Option<&'s Shad
     let before = vs.as_ref().or(ms.as_ref()).and_then(|p| p.as_ref().ok()).map(|d| compile::attribute_places(d));
     let ps = program(record.ps, Link { reads: None, inputs: before });
     let take = |p: Option<Compiled>| p.transpose().map_err(|e| format!("program: {e}"));
-    let mut desc = Desc::new(record, take(vs)?, take(ps)?, take(ms)?, dynamic_bias)?;
+    let semantics: Vec<(u32, String, u32)> = shader(record.vs)
+        .map(|s| shader_compiler::corpus::declared(&s.unit.inputs).into_iter().filter(|d| d.system == 0).map(|d| (d.register, d.name, d.index)).collect())
+        .unwrap_or_default();
+    let mut desc = Desc::linked(record, take(vs)?, take(ps)?, take(ms)?, dynamic_bias, &semantics)?;
     if desc.rect
         && let Some(vs) = &desc.vs
     {

@@ -417,6 +417,47 @@ impl Recorder {
         log::line(&format!("inspect: {name} draws {count} from {first}: vb {:#x} stride {} positions {}", vb.BufferLocation, vb.StrideInBytes, verts.join(" ")));
     }
 
+    /// `LARP_ICONS=survey`: the shapes of a UI fill draw (`icons`), its vertices as the CPU sees them.
+    fn survey_icons(&self, count: u32, first: u32, base: i32, indexed: bool) {
+        if !self.pipeline_name().contains(crate::icons::FILL) {
+            return;
+        }
+        let Some(vb) = self.vertex_view else { return };
+        let index = |k: u64| -> Option<u64> {
+            if !indexed {
+                return Some(first as u64 + k);
+            }
+            let ib = self.index_view?;
+            let wide = ib.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+            let at = memory::resolve(ib.BufferLocation + (first as u64 + k) * if wide { 4 } else { 2 })?;
+            // SAFETY: the game's index memory as the CPU sees it (mapped, as `resolve` found).
+            let i = unsafe { if wide { *(at as *const u32) as i64 } else { *(at as *const u16) as i64 } };
+            Some((i + base as i64) as u64)
+        };
+        let mut triangles = Vec::with_capacity(count as usize);
+        for k in 0..count.min(1 << 16) as u64 {
+            let Some(i) = index(k) else { return };
+            let Some(at) = memory::resolve(vb.BufferLocation + i * vb.StrideInBytes as u64) else { return };
+            // SAFETY: the game's vertex memory as the CPU sees it (mapped, as `resolve` found).
+            triangles.push(crate::icons::Vertex::read(unsafe { std::slice::from_raw_parts(at as *const u8, 16) }));
+        }
+        let buffer = match self.graphics.values.get(&0) {
+            Some(bindings::Value::View(a)) => Some(*a),
+            Some(bindings::Value::Table(a)) => memory::resolve(*a).map(|p| {
+                // SAFETY: the table's first view as the CPU sees it.
+                let w = unsafe { std::slice::from_raw_parts(p as *const u32, 4) };
+                w[0] as u64 | ((w[1] & 0xFFFF) as u64) << 32
+            }),
+            _ => None,
+        };
+        crate::icons::survey(&triangles, |shape| {
+            let at = memory::resolve(buffer? + (shape as u64 + 2) * 16)?;
+            // SAFETY: the shape's two position rows as the CPU sees them.
+            let f = unsafe { std::slice::from_raw_parts(at as *const f32, 8) };
+            Some([[f[0], f[1], f[2], f[3]], [f[4], f[5], f[6], f[7]]])
+        });
+    }
+
     fn pipeline_name(&self) -> String {
         pipelines::of(self.pipeline_object as *mut c_void).map_or_else(|| format!("{:#x}", self.pipeline_object), |p| p.name.clone())
     }
@@ -536,7 +577,7 @@ impl Recorder {
                     log::once(&format!("inspect root {name}"), &format!("inspect: {name} root: {}", parts.join("; ")));
                 }
             }
-            log::once(&format!("inspect draw {name}"), &format!("inspect: {name} draws with viewport {v:?}, scissor {sc:?}, topology {}, {} targets, depth target {:?}", self.topology.0, self.targets.len(), self.depth.map(|d| descriptors::target(d).is_some())));
+            log::once(&format!("inspect draw {name} {v:?} {sc:?}"), &format!("inspect: {name} draws with viewport {v:?}, scissor {sc:?}, topology {}, {} targets, depth target {:?}", self.topology.0, self.targets.len(), self.depth.map(|d| descriptors::target(d).is_some())));
         }
         if self.bound_pipeline != pso.as_raw() as usize {
             // SAFETY: our pipeline on our open list.
@@ -762,6 +803,9 @@ extern "system" fn draw_instanced(this: *mut Object<List>, vertices: u32, instan
             if crate::inspect::on() {
                 r.show_vertices(vertices, first_vertex);
             }
+            if crate::icons::survey_on() {
+                r.survey_icons(vertices, first_vertex, 0, false);
+            }
             let id = r.begin("draw vertices x instances", [vertices, instances, 1]);
             let q = crate::inspect::on().then(|| crate::inspect::stats::begin(&r.pc, &r.pipeline_name())).flatten();
             // SAFETY: a draw on our open list.
@@ -777,6 +821,9 @@ extern "system" fn draw_indexed_instanced(this: *mut Object<List>, indices: u32,
         if r.draw_state() {
             if crate::inspect::on() {
                 r.show_indexed(indices, first_index, base_vertex);
+            }
+            if crate::icons::survey_on() {
+                r.survey_icons(indices, first_index, base_vertex, true);
             }
             let id = r.begin("draw indices x instances", [indices, instances, 1]);
             let q = crate::inspect::on().then(|| crate::inspect::stats::begin(&r.pc, &r.pipeline_name())).flatten();

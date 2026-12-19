@@ -32,6 +32,8 @@ struct Pages {
     free: Vec<u32>,
     /// Page by mapped 64 KiB address.
     mapped: HashMap<u64, u32>,
+    /// Mapped 64 KiB addresses by page (a page may be mapped at several).
+    places: HashMap<u32, Vec<u64>>,
     /// Page windows: start → size.
     windows: BTreeMap<u64, u64>,
     /// Address space the game reserved to place page windows in: start and size.
@@ -211,7 +213,10 @@ pub fn scatter_on(queue: Option<&ID3D12CommandQueue>, addresses: &[u64], numbers
             }
         }
         for (a, i) in pages {
-            p.mapped.insert(a / TILE, i);
+            if let Some(old) = p.mapped.insert(a / TILE, i) {
+                forget(p, old, a / TILE);
+            }
+            p.places.entry(i).or_default().push(a / TILE);
             let (chunk, tile) = (i / CHUNK, i % CHUNK);
             match runs.last_mut() {
                 Some((start, tiles, c, first)) if *c == chunk && *start + *tiles * TILE == a && *first as u64 + *tiles == tile as u64 => *tiles += 1,
@@ -237,7 +242,10 @@ pub fn unmap(address: u64, count: u64) -> bool {
 pub fn unmap_on(queue: Option<&ID3D12CommandQueue>, address: u64, count: u64) -> bool {
     if let Some(p) = PAGES.lock().as_mut() {
         for k in 0..count {
-            p.mapped.remove(&(address / TILE + k));
+            let t = address / TILE + k;
+            if let Some(i) = p.mapped.remove(&t) {
+                forget(p, i, t);
+            }
         }
     }
     let first = address - address % TILE;
@@ -247,6 +255,43 @@ pub fn unmap_on(queue: Option<&ID3D12CommandQueue>, address: u64, count: u64) ->
         }
     }
     win::map_on(queue, address - address % TILE, count * TILE, None)
+}
+
+fn forget(p: &mut Pages, page: u32, tile: u64) {
+    if let Some(v) = p.places.get_mut(&page) {
+        v.retain(|&t| t != tile);
+        if v.is_empty() {
+            p.places.remove(&page);
+        }
+    }
+}
+
+/// The other addresses `[address, address + size)` is mapped at: for each other place its first page is mapped,
+/// that place's address and how many bytes from it map the same pages in the same order.
+pub fn aliases(address: u64, size: u64) -> Vec<(u64, u64)> {
+    let guard = PAGES.lock();
+    let Some(p) = guard.as_ref() else { return Vec::new() };
+    let first = address / TILE;
+    let Some(places) = p.mapped.get(&first).and_then(|page| p.places.get(page)) else { return Vec::new() };
+    let tiles = (address + size.max(1)).div_ceil(TILE) - first;
+    places
+        .iter()
+        .filter(|&&t| t != first)
+        .map(|&t| {
+            let same = 1 + (1..tiles).take_while(|&k| p.mapped.get(&(first + k)).is_some_and(|i| p.mapped.get(&(t + k)) == Some(i))).count() as u64;
+            (t * TILE + address % TILE, size.min(same * TILE - address % TILE))
+        })
+        .collect()
+}
+
+/// Where the CPU sees `[address, address + size)` of a page window in one piece: `address` itself in a window
+/// the CPU may touch, else a place in such a window with the same pages mapped in the same order.
+pub fn cpu_view(address: u64, size: u64) -> Option<u64> {
+    window(address)?;
+    if views::cpu(address) {
+        return Some(address);
+    }
+    aliases(address, size).into_iter().find(|&(a, n)| n >= size && views::cpu(a)).map(|(a, _)| a)
 }
 
 /// The page mapped at `address`, if any.

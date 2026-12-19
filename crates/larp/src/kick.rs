@@ -1,7 +1,6 @@
-//! The movie decoder threads only work when kicked (`fn_206d290`), and the game kicks them from a render phase that
-//! is built at session start, long after the boot's intro movie opens; until then a movie stays on its first frame.
-//! A thread of ours kicks them once a frame (30 Hz) whenever the movie system is up; a kick the game makes as well
-//! only lets the decoders look once more. The same thread asks loaded movies to play (see `request_play`).
+//! Test runs only (`LARP_MOVIE_KICK=1`): wakes the movie decoder threads (`fn_206d290`) at 30 Hz, and asks loaded
+//! movies to play (`LARP_MOVIE_AUTOPLAY=1`). The game needs neither: the boot movie is only preloaded during the
+//! start screen and plays once it is left, when the session's render phases kick the decoders and draw it.
 
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ const PLAYING: u32 = 1 << 29;
 const READY: u8 = 9;
 
 pub fn install() {
-    if std::env::var("LARP_MOVIE_KICK").is_ok_and(|v| v == "0") {
+    if !std::env::var("LARP_MOVIE_KICK").is_ok_and(|v| v == "1") {
         return;
     }
     let _ = std::thread::Builder::new().name("larp movie kick".into()).spawn(|| {
@@ -25,7 +24,7 @@ pub fn install() {
         // SAFETY: the game's kick, which takes its own lock and no arguments.
         let kick: extern "system" fn() = unsafe { std::mem::transmute(game + KICK) };
         let mut kicked = false;
-        let autoplay = !std::env::var("LARP_MOVIE_AUTOPLAY").is_ok_and(|v| v == "0");
+        let autoplay = std::env::var("LARP_MOVIE_AUTOPLAY").is_ok_and(|v| v == "1");
         let mut asked = std::collections::HashSet::new();
         loop {
             std::thread::sleep(Duration::from_millis(33));
@@ -45,7 +44,7 @@ pub fn install() {
     });
 }
 
-/// Stands in for the play request nothing sends during boot (`LARP_MOVIE_AUTOPLAY=0` turns it off): each movie that
+/// The play request (`LARP_MOVIE_AUTOPLAY=1`): each movie that
 /// is loaded and waiting (state 9) and was never asked to play is asked once, as the game's request would.
 fn request_play(game: usize, asked: &mut std::collections::HashSet<usize>) {
     // SAFETY: the game's movie slot table, read and flagged as its own per-frame update does.

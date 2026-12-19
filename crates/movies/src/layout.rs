@@ -76,6 +76,8 @@ unsafe fn store(at: *mut u8, src: Option<&[u8]>, value: u8, n: usize) {
                     None => std::ptr::write_bytes(p as *mut u8, value, k),
                 }
             }
+        } else {
+            base::log::once(&format!("movie page {:#x}", a >> 16), &format!("movies: no page mapped at {a:#x}: {k} bytes of a plane not written"));
         }
         memory::pages::wrote(a as u64, k as u64);
         done += k;

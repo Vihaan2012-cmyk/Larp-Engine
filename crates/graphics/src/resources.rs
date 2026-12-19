@@ -293,7 +293,7 @@ extern "system" fn map(this: *mut Object<Resource>, _subresource: u32, _range: *
         if !r.is_buffer() {
             crate::uploads::mapped(r);
         }
-        let Some(cpu) = memory::resolve(r.address) else {
+        let Some(cpu) = memory::pages::cpu_view(r.address, r.size).or_else(|| memory::resolve(r.address)) else {
             log::once(&format!("map {:#x}", r.address), &format!("graphics: Map of a resource at {:#x}: no CPU memory there", r.address));
             return E_FAIL;
         };

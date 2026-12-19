@@ -52,7 +52,10 @@ pub fn xg_desc(d: &D3D12_RESOURCE_DESC1) -> ResourceDesc {
 
 /// The game wrote `[address, address + size)`: the textures there are brought in before the next lists run.
 pub fn written(address: u64, size: u64) {
-    let held = resources::textures_held(address, size);
+    let mut held = resources::textures_held(address, size);
+    for (a, n) in memory::pages::aliases(address, size) {
+        held.extend(resources::textures_held(a, n));
+    }
     if held.is_empty() {
         return;
     }
@@ -306,7 +309,7 @@ fn record(list: &ID3D12GraphicsCommandList7, r: &Resource, t: &Tools, keep: &mut
 }
 
 /// `LARP_DUMP_TEXTURES=1`: each texture brought in is also written (its first level) as a DDS file under
-/// `%LOCALAPPDATA%\LarpEngine\textures`, once per address (to find what the game draws with, its icon atlas
+/// `textures` beside the game, once per address (to find what the game draws with, its icon atlas
 /// among them).
 fn dump(r: &Resource, layout: &Layout) {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -328,7 +331,7 @@ fn dump(r: &Resource, layout: &Layout) {
     if !unsafe { layout.read(source.as_ptr(), 0, out.as_mut_ptr(), pitch, pitch * rows) } {
         return;
     }
-    let dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("LarpEngine").join("textures");
+    let dir = base::log::beside("textures");
     let _ = std::fs::create_dir_all(&dir);
     let name = dir.join(format!("{:012x}_{w}x{h}_f{}.dds", r.address, r.desc.Format.0));
     let _ = std::fs::write(name, textures::dds::file(r.desc.Format.0 as u32, w, h, pitch, rows, &out));
@@ -379,6 +382,19 @@ fn recording(kind: D3D12_COMMAND_LIST_TYPE) -> Option<Recorded> {
 /// cache), so they are brought in again every `MAPPED_EVERY` at most, by address and size.
 static MAPPED: Lock<Vec<(u64, u64)>> = Lock::new(Vec::new());
 const MAPPED_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The single-channel textures the game maps and writes (glyph caches), for saving beside a shot.
+pub fn mapped_alpha() -> Vec<(u64, crate::inspect::Held)> {
+    let mut out = Vec::new();
+    for (address, size) in MAPPED.lock().clone() {
+        resources::with_textures_in(address, size, |r| {
+            if let (65, Some(t)) = (r.desc.Format.0, r.texture()) {
+                out.push((r.address, crate::inspect::Held { texture: t.clone(), layout: r.layout() }));
+            }
+        });
+    }
+    out
+}
 
 /// The game mapped the texture `r`: brought in now and again from then on.
 pub fn mapped(r: &Resource) {

@@ -206,7 +206,10 @@ fn present(q: &Queue, planes: &[Plane]) -> i32 {
         let shot = shot::wanted().then(|| shot::copy(&list, &texture)).flatten();
         let mut extra = Vec::new();
         if shot.is_some() {
-            let saved = resources::of(first).map(|r| crate::inspect::report(r)).unwrap_or_default();
+            let mut saved = resources::of(first).map(|r| crate::inspect::report(r)).unwrap_or_default();
+            if crate::inspect::on() {
+                saved.extend(crate::uploads::mapped_alpha());
+            }
             for (address, held) in saved {
                 let t = &held.texture;
                 let was = if held.layout == D3D12_BARRIER_LAYOUT_UNDEFINED { D3D12_BARRIER_LAYOUT_COMMON } else { held.layout };

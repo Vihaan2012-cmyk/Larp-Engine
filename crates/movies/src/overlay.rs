@@ -5,7 +5,8 @@
 //! one while it is fresh. Only full-screen movies (1280 pixels wide and
 //! up): the small ones are parts of menus.
 //!
-//! `LARP_MOVIE_OVERLAY=0` leaves the screen to the game's draw.
+//! Off unless `LARP_MOVIE_OVERLAY=1`: the game draws its movies itself (the boot movie plays once the start
+//! screen is left, drawn by the session's render phases).
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -53,7 +54,8 @@ fn shared() -> &'static Shared {
 }
 
 fn enabled() -> bool {
-    true
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MOVIE_OVERLAY").is_ok_and(|v| v == "1"))
 }
 
 /// A frame the player just installed (called on the game's thread: only a

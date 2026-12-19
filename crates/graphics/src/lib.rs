@@ -25,6 +25,7 @@ pub(crate) fn pipelines_hash(bytes: &[u8]) -> u64 {
 mod dxgi;
 mod fence;
 mod formats;
+mod icons;
 mod inspect;
 mod heap;
 mod indirect;

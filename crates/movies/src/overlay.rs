@@ -29,9 +29,24 @@ struct Shared {
 
 static SHARED: Shared = Shared { pending: Mutex::new(None), ready: Condvar::new(), latest: Mutex::new(None) };
 
+impl graphics::present::Picture for Picture {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+}
+
+fn shown() -> Option<Arc<dyn graphics::present::Picture>> {
+    current().or_else(hold_black).map(|p| p as Arc<dyn graphics::present::Picture>)
+}
+
 fn shared() -> &'static Shared {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
+        graphics::present::set_overlay(shown);
         std::thread::Builder::new().name("movie picture".into()).spawn(convert_loop).expect("movie picture thread");
     });
     &SHARED

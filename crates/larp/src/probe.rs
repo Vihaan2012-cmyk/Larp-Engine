@@ -1,6 +1,7 @@
 //! Hardware breakpoints on the game, for finding out what runs (`LARP_BREAK=3c052d0,w:9166060,x:2350ff0:20`, up to four
 //! RVAs, or addresses from 4 GiB up; `w:` watches writes to the 4 bytes there instead of running code; `x:RVA:OFF`
-//! becomes, at its first hit, a write watch on the object its first argument points at, `OFF` bytes in): every thread's debug registers point at them
+//! becomes, at its first hit, a write watch on the object its first argument points at, `OFF` bytes in; `x:RVA:PATH` with a
+//! path such as `rdi+100>10` watches `[rdi+0x100]+0x10`): every thread's debug registers point at them
 //! (threads made later are found once a second), and each hit is logged with its unwound callers at 1, 2, 4, 8,
 //! ... hits and at each new direct caller, the game going on at once.
 
@@ -62,8 +63,9 @@ struct Points {
     count: usize,
     addresses: [AtomicUsize; 4],
     writes: [AtomicBool; 4],
-    /// `x:` points: the offset to watch from the first argument (`usize::MAX`: none).
-    follow: [AtomicUsize; 4],
+    /// `x:` points not yet moved to their write watch.
+    follow: [AtomicBool; 4],
+    paths: [Option<Path>; 4],
     hits: [AtomicU64; 4],
     /// Bumped whenever a point moves: every thread is armed again.
     generation: AtomicU64,
@@ -88,6 +90,65 @@ impl Points {
         }
         dr7
     }
+}
+
+/// A register, an offset, then for each `>off` a pointer read there plus that offset.
+#[derive(Clone)]
+struct Path {
+    register: usize,
+    steps: Vec<usize>,
+}
+
+impl Path {
+    fn parse(s: &str) -> Option<Path> {
+        let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        let mut parts = s.split('>');
+        let first = parts.next()?;
+        let (reg, off) = first.split_once('+').unwrap_or((first, "0"));
+        let (register, first) = match register(reg.trim()) {
+            Some(r) => (r, hex(off)?),
+            None => (RCX, hex(first)?),
+        };
+        let steps = std::iter::once(Some(first)).chain(parts.map(hex)).collect::<Option<Vec<_>>>()?;
+        Some(Path { register, steps })
+    }
+
+    /// The address the path names in this context (None if a pointer on the way cannot be read).
+    fn address(&self, c: *mut u8) -> Option<usize> {
+        // SAFETY: the context Windows passed.
+        let mut at = unsafe { (c.add(self.register) as *const usize).read() }.wrapping_add(self.steps[0]);
+        for &step in &self.steps[1..] {
+            let mut value = 0usize;
+            // SAFETY: a checked read.
+            if unsafe { ReadProcessMemory(-1, at, &mut value as *mut usize as *mut u8, 8, std::ptr::null_mut()) } == 0 {
+                return None;
+            }
+            at = value.wrapping_add(step);
+        }
+        Some(at)
+    }
+}
+
+fn register(name: &str) -> Option<usize> {
+    Some(match name {
+        "rax" => RCX - 8,
+        "rcx" => RCX,
+        "rdx" => RCX + 8,
+        "rbx" => RCX + 16,
+        "rsp" => RCX + 0x18,
+        "rbp" => RCX + 0x20,
+        "rsi" => RCX + 0x28,
+        "rdi" => RCX + 0x30,
+        "r8" => RCX + 0x38,
+        "r9" => RCX + 0x40,
+        "r10" => RCX + 0x48,
+        "r11" => RCX + 0x50,
+        "r12" => RCX + 0x58,
+        "r13" => RCX + 0x60,
+        "r14" => RCX + 0x68,
+        "r15" => RCX + 0x70,
+        _ => return None,
+    })
 }
 
 static POINTS: OnceLock<Points> = OnceLock::new();
@@ -167,16 +228,16 @@ pub fn install() {
     let Ok(list) = std::env::var("LARP_BREAK") else { return };
     let game = place::game();
     let hex = |s: &str| usize::from_str_radix(s.trim_start_matches("0x"), 16).ok();
-    let parsed: Vec<(usize, bool, usize)> = list
+    let parsed: Vec<(usize, bool, Option<Path>)> = list
         .split(',')
         .filter_map(|s| {
             let s = s.trim();
             if let Some(x) = s.strip_prefix("x:") {
-                let (at, off) = x.split_once(':')?;
-                return Some((game + hex(at)?, false, hex(off)?));
+                let (at, path) = x.split_once(':')?;
+                return Some((game + hex(at)?, false, Some(Path::parse(path)?)));
             }
             let (s, write) = s.strip_prefix("w:").map_or((s, false), |s| (s, true));
-            hex(s).map(|n| (if n >= 1 << 32 { n } else { game + n }, write, usize::MAX))
+            hex(s).map(|n| (if n >= 1 << 32 { n } else { game + n }, write, None))
         })
         .take(4)
         .collect();
@@ -188,7 +249,8 @@ pub fn install() {
         count: parsed.len(),
         addresses: std::array::from_fn(|k| AtomicUsize::new(parsed.get(k).map_or(0, |p| p.0))),
         writes: std::array::from_fn(|k| AtomicBool::new(parsed.get(k).is_some_and(|p| p.1))),
-        follow: std::array::from_fn(|k| AtomicUsize::new(parsed.get(k).map_or(usize::MAX, |p| p.2))),
+        follow: std::array::from_fn(|k| AtomicBool::new(parsed.get(k).is_some_and(|p| p.2.is_some()))),
+        paths: std::array::from_fn(|k| parsed.get(k).and_then(|p| p.2.clone())),
         hits: Default::default(),
         generation: AtomicU64::new(0),
     };
@@ -246,32 +308,15 @@ fn arm_new_threads(armed: &mut HashSet<u32>) {
     }
 }
 
-/// `LARP_BREAK_DEREF=reg+off` (reg one of rax rcx rdx rbx rsi rdi r8): the pointer at that address at every hit,
+/// `LARP_BREAK_DEREF=PATH` (as `x:`'s, e.g. `rdi+ac` or `rcx+100>10`): the 8 bytes at that address at every hit,
 /// logged and counted as new whenever it is a new one.
 fn deref(c: *mut u8) -> Option<usize> {
-    static SPEC: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-    let &(at, off) = SPEC
-        .get_or_init(|| {
-            let v = std::env::var("LARP_BREAK_DEREF").ok()?;
-            let (reg, off) = v.split_once('+')?;
-            let at = match reg.trim() {
-                "rax" => RCX - 8,
-                "rcx" => RCX,
-                "rdx" => RCX + 8,
-                "rbx" => RCX + 16,
-                "rsi" => RCX + 0x28,
-                "rdi" => RCX + 0x30,
-                "r8" => RCX + 0x38,
-                _ => return None,
-            };
-            Some((at, usize::from_str_radix(off.trim().trim_start_matches("0x"), 16).ok()?))
-        })
-        .as_ref()?;
-    // SAFETY: the context Windows passed; then a checked read.
-    let base = unsafe { (c.add(at) as *const usize).read() };
+    static SPEC: OnceLock<Option<Path>> = OnceLock::new();
+    let path = SPEC.get_or_init(|| Path::parse(&std::env::var("LARP_BREAK_DEREF").ok()?)).as_ref()?;
+    let at = path.address(c)?;
     let mut value = 0usize;
     // SAFETY: a checked read.
-    unsafe { ReadProcessMemory(-1, base + off, &mut value as *mut usize as *mut u8, 8, std::ptr::null_mut()) };
+    unsafe { ReadProcessMemory(-1, at, &mut value as *mut usize as *mut u8, 8, std::ptr::null_mut()) };
     Some(value)
 }
 
@@ -286,15 +331,17 @@ extern "system" fn handler(p: *mut Pointers) -> i32 {
         let c = (*p).context;
         let dr6 = (c.add(DR6) as *const usize).read();
         let Some(k) = (0..points.count).find(|&k| dr6 & (1 << k) != 0 && (points.write(k) || points.address(k) == r.address)) else { return SEARCH };
-        let follow = points.follow[k].swap(usize::MAX, Ordering::Relaxed);
-        if follow != usize::MAX {
-            let at = ((c.add(RCX) as *const usize).read() + follow) & !3;
+        let target = if points.follow[k].load(Ordering::Relaxed) { points.paths[k].as_ref().and_then(|p| p.address(c)) } else { None };
+        if let Some(at) = target {
+            points.follow[k].store(false, Ordering::Relaxed);
+            let at = at & !3;
             points.addresses[k].store(at, Ordering::Relaxed);
             points.writes[k].store(true, Ordering::Relaxed);
             points.generation.fetch_add(1, Ordering::Relaxed);
             (c.add(DR0 + 8 * k) as *mut usize).write(at);
             (c.add(DR7) as *mut usize).write(points.dr7());
-            let value = (at as *const u32).read_volatile();
+            let mut value = 0u32;
+            ReadProcessMemory(-1, at, &mut value as *mut u32 as *mut u8, 4, std::ptr::null_mut());
             base::error::kept(|| log::line(&format!("probe: {} first ran: watching writes at {at:#x} (now {value:#x})", place::name(r.address))));
             (c.add(DR6) as *mut usize).write(0);
             let flags = c.add(EFLAGS) as *mut u32;

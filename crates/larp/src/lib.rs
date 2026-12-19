@@ -3,10 +3,15 @@
 //! starts them and exports their functions. Functions not written yet name themselves in larp.log once and
 //! answer 0.
 
+mod cover;
 mod crash;
 mod patch;
 mod hang;
+mod kick;
 mod probe;
+mod screens;
+mod sse4a;
+mod trace;
 
 pub use audio;
 pub use graphics;
@@ -25,11 +30,17 @@ extern "system" fn DllMain(module: *mut std::ffi::c_void, reason: u32, _reserved
     if reason == PROCESS_ATTACH {
         base::log::start(module);
         crash::install();
+        sse4a::install();
         patch::install();
+        screens::install();
+        kick::install();
+        cover::install();
         hang::install();
         hang::profile();
         probe::install();
+        trace::install();
         runtime::install();
+        input::install();
         memory::install();
         network::install();
     }

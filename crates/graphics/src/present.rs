@@ -29,6 +29,26 @@ struct Chain {
     size: (u32, u32),
     format: DXGI_FORMAT,
     queue: usize,
+    /// Per ring slot: an upload buffer (mapped) holding the overlay picture that slot's copy shows.
+    uploads: Vec<Option<(ID3D12Resource, *mut u8, usize)>>,
+}
+
+/// A picture shown in place of the game's frame (a playing full-screen movie: see `set_overlay`).
+pub trait Picture: Send + Sync {
+    fn size(&self) -> (u32, u32);
+    /// RGBA8 rows of `width * 4` bytes.
+    fn rgba(&self) -> &[u8];
+    /// The picture's own buffer address, to tell a new picture from one already uploaded.
+    fn id(&self) -> usize {
+        self.rgba().as_ptr() as usize
+    }
+}
+
+static OVERLAY: std::sync::OnceLock<fn() -> Option<std::sync::Arc<dyn Picture>>> = std::sync::OnceLock::new();
+
+/// Gives the presenter a source of pictures to show over the game's frame while one is there.
+pub fn set_overlay(source: fn() -> Option<std::sync::Arc<dyn Picture>>) {
+    let _ = OVERLAY.set(source);
 }
 
 // SAFETY: DXGI objects are used under the lock only.
@@ -95,12 +115,15 @@ fn make(q: &Queue, size: (u32, u32), format: DXGI_FORMAT) -> windows::core::Resu
             ring.push((a, l, 0));
         }
         let fence: ID3D12Fence = g.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        Ok(Chain { swap, ring, fence, value: 0, slot: 0, size, format, queue: q as *const Queue as usize })
+        Ok(Chain { swap, ring, fence, value: 0, slot: 0, size, format, queue: q as *const Queue as usize, uploads: vec![None, None, None] })
     }
 }
 
 fn present(q: &Queue, planes: &[Plane]) -> i32 {
     let Some(plane) = planes.first() else { return E_INVALIDARG };
+    if planes.len() > 1 {
+        log::once(&format!("present planes {}", planes.len()), &format!("present: {} planes given; only the first is shown", planes.len()));
+    }
     if plane.resources.is_null() || plane.count == 0 {
         return E_INVALIDARG;
     }
@@ -172,8 +195,30 @@ fn present(q: &Queue, planes: &[Plane]) -> i32 {
         list.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 2, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: to.as_ptr() } }]);
         let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(back.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ..Default::default() };
         let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(texture.clone())), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ..Default::default() };
-        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        let overlay = OVERLAY.get().and_then(|f| f()).filter(|p| p.size() == size);
+        match overlay.and_then(|p| upload(c, &p)) {
+            Some(from) => {
+                log::once("present overlay", "present: showing the playing movie's picture");
+                list.CopyTextureRegion(&dst, 0, 0, 0, &from, None)
+            }
+            None => list.CopyTextureRegion(&dst, 0, 0, 0, &src, None),
+        }
         let shot = shot::wanted().then(|| shot::copy(&list, &texture)).flatten();
+        let mut extra = Vec::new();
+        if shot.is_some() {
+            let saved = resources::of(first).map(|r| crate::inspect::report(r)).unwrap_or_default();
+            for (address, held) in saved {
+                let t = &held.texture;
+                let was = if held.layout == D3D12_BARRIER_LAYOUT_UNDEFINED { D3D12_BARRIER_LAYOUT_COMMON } else { held.layout };
+                let there = [barrier(t, was, D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE)];
+                list.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: there.as_ptr() } }]);
+                if let Some(s) = shot::copy(&list, t) {
+                    extra.push((address, s));
+                }
+                let back = [barrier(t, D3D12_BARRIER_LAYOUT_COPY_SOURCE, was, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)];
+                list.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: back.as_ptr() } }]);
+            }
+        }
         let from = [
             barrier(&back, D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_NO_ACCESS),
             barrier(&texture, D3D12_BARRIER_LAYOUT_COPY_SOURCE, layout, D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON),
@@ -189,7 +234,10 @@ fn present(q: &Queue, planes: &[Plane]) -> i32 {
         let _ = q.pc.Signal(&c.fence, c.value);
         c.ring[c.slot].2 = c.value;
         if let Some(s) = shot {
-            s.save(&c.fence, c.value);
+            s.save(&c.fence, c.value, "");
+        }
+        for (address, s) in extra {
+            s.save(&c.fence, c.value, &format!("-{address:x}"));
         }
         c.slot = (c.slot + 1) % c.ring.len();
         let hr = c.swap.Present(0, DXGI_PRESENT_ALLOW_TEARING);
@@ -200,6 +248,68 @@ fn present(q: &Queue, planes: &[Plane]) -> i32 {
     0
 }
 
+/// Puts `picture` into the current ring slot's upload buffer, in the swap chain's channel order; the copy source.
+fn upload(c: &mut Chain, picture: &std::sync::Arc<dyn Picture>) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
+    let (width, height) = picture.size();
+    let pitch = width as u64 * 4;
+    if pitch % 256 != 0 || !(c.format == DXGI_FORMAT_R8G8B8A8_UNORM || c.format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        return None;
+    }
+    let bytes = pitch * height as u64;
+    let rgba = picture.rgba();
+    if (rgba.len() as u64) < bytes {
+        return None;
+    }
+    if c.uploads[c.slot].is_none() {
+        let g = base::gpu::gpu()?;
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain upload buffer of our own, mapped for its whole life.
+        unsafe {
+            g.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer).ok()?;
+            let buffer = buffer?;
+            let mut at = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut at)).ok()?;
+            c.uploads[c.slot] = Some((buffer, at as *mut u8, 0));
+        }
+    }
+    let (buffer, at, held) = c.uploads[c.slot].clone()?;
+    // SAFETY: the mapped buffer holds `bytes`; the GPU is done with this slot (its fence was waited for).
+    let out = unsafe { std::slice::from_raw_parts_mut(at, bytes as usize) };
+    if held != picture.id() {
+        if c.format == DXGI_FORMAT_B8G8R8A8_UNORM {
+            for (o, i) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                o.copy_from_slice(&[i[2], i[1], i[0], i[3]]);
+            }
+        } else {
+            out.copy_from_slice(&rgba[..bytes as usize]);
+        }
+    }
+    if let Some(u) = c.uploads[c.slot].as_mut() {
+        u.2 = picture.id();
+    }
+    Some(D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(buffer)),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: c.format, Width: width, Height: height, Depth: 1, RowPitch: pitch as u32 },
+            },
+        },
+    })
+}
+
 pub extern "system" fn present_x(this: *mut Object<Queue>, count: u32, planes: *const Plane, _parameters: *const c_void) -> i32 {
     guard("ID3D12CommandQueue::PresentX", E_FAIL, || {
         let Some(q) = queue::of(this as *mut c_void) else { return E_INVALIDARG };
@@ -207,6 +317,7 @@ pub extern "system" fn present_x(this: *mut Object<Queue>, count: u32, planes: *
             return E_INVALIDARG;
         }
         count_frame();
+        log::once("present caller", &format!("present: first frame from {}", base::place::here(12)));
         // SAFETY: the game's planes.
         present(q, unsafe { std::slice::from_raw_parts(planes, count as usize) })
     })
@@ -356,7 +467,7 @@ mod shot {
 
     impl Shot {
         /// Once `fence` reaches `value`: the pixels as a 32-bit BMP (8-bit RGBA and BGRA planes).
-        pub fn save(self, fence: &ID3D12Fence, value: u64) {
+        pub fn save(self, fence: &ID3D12Fence, value: u64, suffix: &str) {
             let n = FRAME.load(Ordering::Relaxed);
             // SAFETY: waits for our copy, then reads our mapped readback buffer.
             unsafe {
@@ -383,7 +494,15 @@ mod shot {
                 out.extend_from_slice(&[1, 0, 32, 0, 0, 0, 0, 0]);
                 out.extend_from_slice(&((w * h * 4) as u32).to_le_bytes());
                 out.extend_from_slice(&[0u8; 16]);
+                let single = matches!(self.format.0, 61 | 62 | 63 | 64 | 65);
                 for y in 0..h {
+                    if single {
+                        let row = std::slice::from_raw_parts((p as *const u8).add(y * pitch), w);
+                        for &v in row {
+                            out.extend_from_slice(&[v, v, v, 255]);
+                        }
+                        continue;
+                    }
                     let row = std::slice::from_raw_parts((p as *const u8).add(y * pitch), w * 4);
                     for px in row.chunks_exact(4) {
                         if bgra {
@@ -394,7 +513,7 @@ mod shot {
                     }
                 }
                 self.buffer.Unmap(0, None);
-                let path = base::log::beside(&format!("larp-shot-{n}.bmp"));
+                let path = base::log::beside(&format!("larp-shot-{n}{suffix}.bmp"));
                 match std::fs::write(&path, &out) {
                     Ok(()) => log::line(&format!("present: frame {n} saved to {} (format {})", path.display(), self.format.0)),
                     Err(e) => log::line(&format!("present: frame {n} not saved: {e}")),

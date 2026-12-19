@@ -27,7 +27,8 @@ pub struct Shader {
 }
 
 impl Shader {
-    pub fn new(unit: Unit) -> Self {
+    pub fn new(mut unit: Unit) -> Self {
+        link_by_signature(&mut unit);
         let u = &unit;
         let mut bytes = instructions(u).unwrap_or_else(|| u.code.iter().flat_map(|w| w.to_le_bytes()).collect());
         bytes.extend(format!("|{}|{}|{}|{:?}|", u.wave32, u.vector_inputs, u.pixel, u.setup).bytes());
@@ -44,6 +45,26 @@ impl Shader {
     /// What the pixel program reads of each attribute slot (worked out once).
     pub fn reads(&self) -> &BTreeMap<u8, u8> {
         self.reads.get_or_init(|| compile::pixel_reads(&self.unit))
+    }
+}
+
+/// A pixel program's attribute slots as the vertex stage's parameter numbers. The console packet names each
+/// attribute by its register in the program's declared inputs (ISG1), where system values such as the
+/// position take registers too; the vertex stage exports its parameters in the order of its declared
+/// non-system outputs. So an attribute's parameter is its register's rank among the non-system inputs (the
+/// two stages declare the same structure). Programs this changes get a new identity, so only they are made
+/// again.
+fn link_by_signature(unit: &mut Unit) {
+    let Setup::Pixel(p) = &mut unit.setup else { return };
+    let declared = shader_compiler::corpus::declared(&unit.inputs);
+    if declared.is_empty() {
+        return;
+    }
+    for (_, slot) in p.inputs.iter_mut().take(p.input_count as usize) {
+        let register = *slot as u32;
+        if declared.iter().any(|d| d.register == register && d.system == 0) {
+            *slot = declared.iter().filter(|d| d.system == 0 && d.register < register).map(|d| d.register).collect::<std::collections::BTreeSet<_>>().len() as u8;
+        }
     }
 }
 

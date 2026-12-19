@@ -40,6 +40,8 @@ pub struct Info {
     pub desc: D3D12_DESCRIPTOR_HEAP_DESC,
     pub address: u64,
     pub pc: Pc,
+    /// The next slot of a shader-visible heap's table area (`table`).
+    ring: std::sync::atomic::AtomicU32,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -56,6 +58,11 @@ impl Info {
         }
     }
 
+    /// Slots after the covered ones that hold tables of the game's own memory (`table`).
+    fn tables(&self) -> u32 {
+        if self.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER { SAMPLER_TABLES } else { VIEW_TABLES }
+    }
+
     fn size(&self) -> u32 {
         SIZES.get(self.desc.Type.0 as usize).copied().unwrap_or(32)
     }
@@ -69,7 +76,29 @@ impl Info {
         if let Some(at) = self.handle(slot, second) {
             f(at);
             self.publish(slot, second, 1);
+            self.mark(slot);
         }
+    }
+
+    /// The console memory of slot `slot` (None past the heap).
+    fn bytes(&self, slot: u32) -> Option<*mut u8> {
+        (slot < self.desc.NumDescriptors).then(|| (self.address + slot as u64 * self.size() as u64) as *mut u8)
+    }
+
+    /// Leaves a token in the console memory of slot `slot` naming it (`Token`, in the slot's second 16 bytes): the
+    /// game copies descriptors as bytes into tables of its own memory, and the token is how such a table finds its
+    /// views again.
+    fn mark(&self, slot: u32) {
+        if slot >= self.desc.NumDescriptors || self.size() < 32 {
+            return;
+        }
+        if crate::inspect::on() && std::env::var("LARP_SLOT").is_ok_and(|v| v == format!("{:x}:{slot:x}", self.address)) {
+            let ours: Vec<String> = format!("{}", std::backtrace::Backtrace::force_capture()).lines().filter(|l| l.contains("graphics::")).take(6).map(|l| l.trim().to_string()).collect();
+            log::line(&format!("inspect: slot {slot:#x} of heap {:#x} written by {}", self.address, ours.join(" < ")));
+        }
+        let token = Token { magic: TOKEN, heap: self.address as u32, slot, kind: self.desc.Type.0 as u32 };
+        // SAFETY: the slot's second 16 bytes in our heap's committed memory.
+        unsafe { ((self.address + slot as u64 * self.size() as u64 + 16) as *mut Token).write_unaligned(token) };
     }
 
     /// Copies `count` written shadow slots from `slot` (first or second views) to the shader-visible heap.
@@ -111,7 +140,7 @@ impl Info {
 impl Drop for Info {
     fn drop(&mut self) {
         if let Pc::Visible { first, second, covered } = self.pc {
-            let n = covered + 1;
+            let n = covered + self.tables() + 1;
             heap::with(|h| {
                 if self.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
                     h.samplers.ranges.give(first, n);
@@ -123,6 +152,26 @@ impl Drop for Info {
         }
         low::free(self.address);
     }
+}
+
+/// What a slot's console bytes hold: `TOKEN`, the heap's address, the slot and the heap type.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Token {
+    pub magic: u32,
+    pub heap: u32,
+    pub slot: u32,
+    pub kind: u32,
+}
+
+pub const TOKEN: u32 = 0x4450_524C;
+
+/// The token of the slot whose console bytes start at `at`, if one is there.
+pub fn token_at(at: u64) -> Option<Token> {
+    let p = memory::resolve(at + 16)?;
+    // SAFETY: mapped memory, as `resolve` found.
+    let t = unsafe { (p as *const Token).read_unaligned() };
+    (t.magic == TOKEN).then_some(t)
 }
 
 /// Every console heap by address.
@@ -208,6 +257,83 @@ extern "system" fn get_border_colors(_this: *mut Object<Handle>) -> u32 {
     0
 }
 
+/// Slots of each shader-visible heap's table area: copies of the views a table in the game's own memory names
+/// (`table`), handed out round a ring (a frame's tables use some hundreds).
+const VIEW_TABLES: u32 = 16 << 10;
+const SAMPLER_TABLES: u32 = 256;
+
+/// A descriptor table the game put in its own memory, by copying the console bytes of heap slots there (each
+/// slot's bytes hold our `Token`), staged for programs: its views are copied into the table area of `bound` (the
+/// heap of that kind bound now), followed by a null view.
+pub struct Staged {
+    /// PC heap index of the copies of the table's first slot (first views, and second views).
+    pub first: u32,
+    pub second: u32,
+    /// Slots staged (a program reading a slot at or past it gets the null view after them).
+    pub count: u32,
+}
+
+/// Stages the table at `address` (None when it holds no token, or the bound heap has no table area).
+pub fn stage(address: u64, bound: &Info) -> Option<Staged> {
+    let Pc::Visible { first, second, covered } = bound.pc else { return None };
+    let size = bound.size() as u64;
+    let mut tokens = Vec::new();
+    let mut misses = 0;
+    for k in 0..64u64 {
+        match token_at(address + k * size).filter(|t| t.kind == bound.desc.Type.0 as u32) {
+            Some(t) => {
+                tokens.extend(std::iter::repeat_n(None, misses));
+                tokens.push(Some(t));
+                misses = 0;
+            }
+            None if tokens.is_empty() && k >= 8 => return None,
+            None => {
+                misses += 1;
+                if misses > 8 {
+                    break;
+                }
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let n = tokens.len() as u32;
+    let area = bound.tables();
+    let mut pos = bound.ring.fetch_add(n + 1, std::sync::atomic::Ordering::Relaxed) % area;
+    if pos + n + 1 > area {
+        pos = 0;
+    }
+    let g = gpu()?;
+    let sampler = bound.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    let halves: &[bool] = if sampler { &[false] } else { &[false, true] };
+    // The views' handles first (a heap's `handle` takes the PC heap's lock, so not inside `heap::with`).
+    let sources: Vec<Vec<Option<D3D12_CPU_DESCRIPTOR_HANDLE>>> = {
+        let heaps = HEAPS.lock();
+        tokens.iter().chain([None].iter()).map(|t| halves.iter().map(|&half| t.and_then(|t| heaps.get(&(t.heap as u64))?.handle(t.slot, half))).collect()).collect()
+    };
+    let kind = if sampler { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER } else { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV };
+    heap::with(|h| {
+        let space = if sampler { &h.samplers } else { &h.views };
+        let nulls = if sampler { [h.null_sampler, h.null_sampler] } else { [h.null_view, h.null_unordered] };
+        for (k, srcs) in sources.iter().enumerate() {
+            let slot = covered + pos + k as u32;
+            for (i, (&half, src)) in halves.iter().zip(srcs).enumerate() {
+                let base = if half { second } else { first };
+                let src = src.unwrap_or_else(|| space.shadow(nulls[i]));
+                // SAFETY: one descriptor between CPU handles of ours.
+                unsafe { g.device.CopyDescriptorsSimple(1, space.shadow(base + slot), src, kind) };
+            }
+        }
+        space.publish(first + covered + pos, n + 1);
+        if !sampler {
+            space.publish(second + covered + pos, n + 1);
+        }
+    });
+    log::once("table staged", &format!("graphics: a table of the game's memory at {address:#x} ({n} slots: {:?}) staged", tokens.iter().map(|t| t.map(|t| (t.heap, t.slot))).collect::<Vec<_>>()));
+    Some(Staged { first: first + covered + pos, second: second + covered + pos, count: n })
+}
+
 /// `ID3D12Device::CreateDescriptorHeap`.
 /// PC view slots left for other heaps when a console heap is too big to cover whole.
 const SPARE_VIEWS: u32 = 64 << 10;
@@ -225,24 +351,25 @@ pub fn create(desc: *const D3D12_DESCRIPTOR_HEAP_DESC, out: *mut *mut c_void) ->
             // One more slot than covered in each range: the last stays null (programs reading a slot past the
             // covered ones land there: `abi::RESOURCE_COUNT`).
             if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
-                h.samplers.ranges.take(n + 1).map(|first| (first, 0, n))
+                let covered = n.min(h.samplers.ranges.largest().saturating_sub(SAMPLER_TABLES + 1));
+                h.samplers.ranges.take(covered + SAMPLER_TABLES + 1).map(|first| (first, 0, covered))
             } else {
-                let covered = n.min(h.views.ranges.largest().saturating_sub(SPARE_VIEWS) / 2 - 1);
+                let covered = n.min(h.views.ranges.largest().saturating_sub(SPARE_VIEWS) / 2 - 1 - VIEW_TABLES);
                 if covered < n {
                     log::line(&format!("graphics: shader-visible heap of {n} descriptors is bigger than the PC heap has room for: its first {covered} slots are kept"));
                 }
                 if covered == 0 {
                     return None;
                 }
-                let first = h.views.ranges.take(covered + 1)?;
-                match h.views.ranges.take(covered + 1) {
+                let first = h.views.ranges.take(covered + VIEW_TABLES + 1)?;
+                match h.views.ranges.take(covered + VIEW_TABLES + 1) {
                     Some(second) => {
-                        h.views.clear(first, covered + 1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, false);
-                        h.views.clear(second, covered + 1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, true);
+                        h.views.clear(first, covered + VIEW_TABLES + 1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, false);
+                        h.views.clear(second, covered + VIEW_TABLES + 1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, true);
                         Some((first, second, covered))
                     }
                     None => {
-                        h.views.ranges.give(first, covered + 1);
+                        h.views.ranges.give(first, covered + VIEW_TABLES + 1);
                         None
                     }
                 }
@@ -272,12 +399,17 @@ pub fn create(desc: *const D3D12_DESCRIPTOR_HEAP_DESC, out: *mut *mut c_void) ->
             Err(e) => return e.code().0,
         }
     };
-    let size = n as u64 * SIZES[d.Type.0 as usize] as u64;
+    // Shader-visible heaps' memory also holds their table areas (past the covered slots: `table`).
+    let slots = match pc {
+        Pc::Visible { covered, .. } => n.max(covered + if d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER { SAMPLER_TABLES } else { VIEW_TABLES } + 1),
+        Pc::Cpu(_) => n,
+    };
+    let size = slots as u64 * SIZES[d.Type.0 as usize] as u64;
     let address = low::take(size);
     if address == 0 {
         return E_OUTOFMEMORY;
     }
-    let info = Arc::new(Info { desc: d, address, pc });
+    let info = Arc::new(Info { desc: d, address, pc, ring: std::sync::atomic::AtomicU32::new(0) });
     HEAPS.lock().insert(address, info.clone());
     log::line(&format!("graphics: descriptor heap type {} of {n} at {address:#x}{}", d.Type.0, if visible { ", shader visible" } else { "" }));
     let ours = methods!(D3D12DescriptorHeap {
@@ -327,28 +459,55 @@ pub fn constant_view(at: D3D12_CPU_DESCRIPTOR_HANDLE, address: u64, size: u64) {
 }
 
 /// A buffer's two views at console slot `handle`.
-fn buffer_views(handle: u64, address: u64, size: u64) {
+fn buffer_views(handle: u64, address: u64, size: u64, stride: u32) {
+    buffer_views_as(handle, address, size, stride, false)
+}
+
+/// `buffer_views`, the console descriptor's records counted in bytes when `bytes` (a constant buffer: rows of
+/// 16 bytes that programs also index, bounded by its size).
+fn buffer_views_as(handle: u64, address: u64, size: u64, stride: u32, bytes: bool) {
     let Some((info, slot)) = find(handle) else {
         log::once("view outside heaps", &format!("graphics: a view written at {handle:#x}, outside every heap"));
         return;
     };
     info.write(slot, false, |h| raw_view(h, address, size));
     info.write(slot, true, |h| constant_view(h, address, size));
+    // The console's buffer descriptor in the slot's first 16 bytes: programs that read a descriptor from memory
+    // (a table the game copied the slot's bytes into) follow it to the buffer itself.
+    if let Some(at) = info.bytes(slot) {
+        // Raw (byte records, out-of-range mode 3) or structured and typed (element records of `stride` bytes,
+        // index-checked mode 1), as the console's views are.
+        let words = if stride == 0 || bytes {
+            [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, size.min(u32::MAX as u64) as u32, 3 << 28]
+        } else {
+            [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, (size / stride as u64).min(u32::MAX as u64) as u32, 1 << 28]
+        };
+        // SAFETY: the slot's first 16 bytes in our heap's committed memory.
+        unsafe { (at as *mut [u32; 4]).write_unaligned(words) };
+    }
+    if crate::inspect::on() {
+        BUFFERS.lock().insert((info.address, slot), (address, size));
+    }
 }
+
+/// `LARP_INSPECT`: the buffer each view slot was last made for, by heap address and slot.
+pub static BUFFERS: Lock<BTreeMap<(u64, u32), (u64, u64)>> = Lock::new(BTreeMap::new());
 
 /// `CreateConstantBufferView`.
 pub fn constant_buffer(desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, handle: u64) {
     // SAFETY: the game's description.
     let Some(d) = (unsafe { desc.as_ref() }) else { return };
-    buffer_views(handle, d.BufferLocation, d.SizeInBytes as u64);
+    buffer_views_as(handle, d.BufferLocation, d.SizeInBytes as u64, 16, true);
 }
 
 fn texture_srv(r: &Resource, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let (Some(g), Some(t)) = (gpu(), r.texture()) else { return };
     // SAFETY: a plain query on our texture.
-    let made = unsafe { t.GetDesc() }.Format;
+    let whole = unsafe { t.GetDesc() };
+    let made = whole.Format;
     let desc = desc.map(|d| {
         let mut d = *d;
+        fit_view(&mut d, whole.MipLevels as u32, whole.DepthOrArraySize as u32);
         d.Format = formats::depth_read(formats::view(d.Format, made));
         if formats::stencil(d.Format) {
             match d.ViewDimension {
@@ -367,6 +526,48 @@ fn texture_srv(r: &Resource, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, at:
     });
     // SAFETY: a view of our texture at a CPU handle of ours.
     unsafe { g.device.CreateShaderResourceView(t, desc.or(fallback).as_ref().map(|d| d as *const _), at) };
+}
+
+/// Keeps a view's mip and slice ranges inside the texture made for it (the console reads past them; the PC refuses
+/// the view): a range that runs past the end covers everything from its first.
+fn fit_view(d: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, mips: u32, slices: u32) {
+    let fit = |first: &mut u32, count: &mut u32, total: u32| {
+        *first = (*first).min(total.saturating_sub(1));
+        if *count != u32::MAX && first.saturating_add(*count) > total {
+            *count = u32::MAX;
+        }
+    };
+    // SAFETY: each arm reads the part of the union its view dimension selects.
+    unsafe {
+        let a = &mut d.Anonymous;
+        match d.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => fit(&mut a.Texture1D.MostDetailedMip, &mut a.Texture1D.MipLevels, mips),
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let v = &mut a.Texture1DArray;
+                fit(&mut v.MostDetailedMip, &mut v.MipLevels, mips);
+                fit(&mut v.FirstArraySlice, &mut v.ArraySize, slices);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => fit(&mut a.Texture2D.MostDetailedMip, &mut a.Texture2D.MipLevels, mips),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let v = &mut a.Texture2DArray;
+                fit(&mut v.MostDetailedMip, &mut v.MipLevels, mips);
+                fit(&mut v.FirstArraySlice, &mut v.ArraySize, slices);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                let v = &mut a.Texture2DMSArray;
+                fit(&mut v.FirstArraySlice, &mut v.ArraySize, slices);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => fit(&mut a.Texture3D.MostDetailedMip, &mut a.Texture3D.MipLevels, mips),
+            D3D12_SRV_DIMENSION_TEXTURECUBE => fit(&mut a.TextureCube.MostDetailedMip, &mut a.TextureCube.MipLevels, mips),
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let v = &mut a.TextureCubeArray;
+                fit(&mut v.MostDetailedMip, &mut v.MipLevels, mips);
+                v.First2DArrayFace = v.First2DArrayFace.min(slices.saturating_sub(6));
+                v.NumCubes = v.NumCubes.min((slices - v.First2DArrayFace) / 6).max(1);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn texture_uav(r: &Resource, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -390,15 +591,16 @@ fn texture_uav(r: &Resource, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, at
 }
 
 /// The byte range a buffer view covers.
-fn buffer_range(r: &Resource, first: u64, count: u32, stride: u32, format: DXGI_FORMAT, raw: bool) -> (u64, u64) {
+fn buffer_range(r: &Resource, first: u64, count: u32, stride: u32, format: DXGI_FORMAT, raw: bool) -> (u64, u64, u32) {
     range_at(r.address, r.size, first, count, stride, format, raw)
 }
 
-fn range_at(base: u64, whole: u64, first: u64, count: u32, stride: u32, format: DXGI_FORMAT, raw: bool) -> (u64, u64) {
+/// A buffer view's bytes and its element stride (0 for a raw view).
+fn range_at(base: u64, whole: u64, first: u64, count: u32, stride: u32, format: DXGI_FORMAT, raw: bool) -> (u64, u64, u32) {
     let element = if raw { 4 } else if stride != 0 { stride as u64 } else { format_bytes(format).max(1) };
     let start = base + first * element;
     let size = if count == 0 { whole.saturating_sub(first * element) } else { count as u64 * element };
-    (start, size)
+    (start, size, if raw { 0 } else { element as u32 })
 }
 
 fn format_bytes(f: DXGI_FORMAT) -> u64 {
@@ -420,33 +622,46 @@ pub fn shader_resource(resource: *mut c_void, desc: *const D3D12_SHADER_RESOURCE
         return;
     };
     if r.is_buffer() {
-        let (address, size) = match d {
+        let (address, size, stride) = match d {
             // SAFETY: a buffer view's description holds its buffer part.
             Some(d) if d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER => unsafe {
                 let b = d.Anonymous.Buffer;
                 buffer_range(r, b.FirstElement, b.NumElements, b.StructureByteStride, d.Format, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
             },
-            _ => (r.address, r.size),
+            _ => (r.address, r.size, 0),
         };
-        return buffer_views(handle, address, size);
+        return buffer_views(handle, address, size, stride);
     }
     let Some((info, slot)) = find(handle) else { return };
     info.write(slot, false, |h| texture_srv(r, d, h));
+    if crate::inspect::on() {
+        TEXTURE_VIEWS.lock().insert((info.address, slot), (r.address, r.desc.Width, r.desc.Height, r.desc.Format.0));
+    }
 }
+
+/// `LARP_INSPECT`: the texture each view slot was last made for: console address, width, height, format.
+pub static TEXTURE_VIEWS: Lock<BTreeMap<(u64, u32), (u64, u64, u32, i32)>> = Lock::new(BTreeMap::new());
 
 /// `CreatePlaced(Raw)ShaderResourceViewX`: a view of memory at `location` laid out as `d` (a buffer, or a
 /// texture made for it).
 pub fn placed_shader_resource(d: &D3D12_RESOURCE_DESC, location: u64, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, handle: u64) {
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        let (address, size) = match desc {
+        if crate::inspect::on()
+            && let Some(v) = desc
+        {
+            // SAFETY: a buffer view's description holds its buffer part.
+            let b = unsafe { v.Anonymous.Buffer };
+            log::once(&format!("inspect placed srv {} {} {}", v.Format.0, b.StructureByteStride, b.Flags.0), &format!("inspect: placed buffer view: dimension {} format {} first {} elements {} stride {} flags {} (buffer {} bytes)", v.ViewDimension.0, v.Format.0, b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0, d.Width));
+        }
+        let (address, size, stride) = match desc {
             // SAFETY: a buffer view's description holds its buffer part.
             Some(v) if v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER => unsafe {
                 let b = v.Anonymous.Buffer;
                 range_at(location, d.Width, b.FirstElement, b.NumElements, b.StructureByteStride, v.Format, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
             },
-            _ => (location, d.Width),
+            _ => (location, d.Width, 0),
         };
-        return buffer_views(handle, address, size);
+        return buffer_views(handle, address, size, stride);
     }
     let Some(texture) = resources::view_texture(location, d) else { return };
     shader_resource(texture, desc.map_or(std::ptr::null(), |v| v as *const _), handle);
@@ -455,15 +670,15 @@ pub fn placed_shader_resource(d: &D3D12_RESOURCE_DESC, location: u64, desc: Opti
 /// `CreatePlaced(Raw)UnorderedAccessViewX`.
 pub fn placed_unordered_access(d: &D3D12_RESOURCE_DESC, location: u64, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, handle: u64) {
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        let (address, size) = match desc {
+        let (address, size, stride) = match desc {
             // SAFETY: a buffer view's description holds its buffer part.
             Some(v) if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER => unsafe {
                 let b = v.Anonymous.Buffer;
                 range_at(location, d.Width, b.FirstElement, b.NumElements, b.StructureByteStride, v.Format, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
             },
-            _ => (location, d.Width),
+            _ => (location, d.Width, 0),
         };
-        return buffer_views(handle, address, size);
+        return buffer_views(handle, address, size, stride);
     }
     let Some(texture) = resources::view_texture(location, d) else { return };
     unordered_access(texture, desc.map_or(std::ptr::null(), |v| v as *const _), handle);
@@ -475,15 +690,15 @@ pub fn unordered_access(resource: *mut c_void, desc: *const D3D12_UNORDERED_ACCE
     let d = unsafe { desc.as_ref() };
     let Some(r) = resources::of(resource) else { return };
     if r.is_buffer() {
-        let (address, size) = match d {
+        let (address, size, stride) = match d {
             // SAFETY: a buffer view's description holds its buffer part.
             Some(d) if d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER => unsafe {
                 let b = d.Anonymous.Buffer;
                 buffer_range(r, b.FirstElement, b.NumElements, b.StructureByteStride, d.Format, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
             },
-            _ => (r.address, r.size),
+            _ => (r.address, r.size, 0),
         };
-        return buffer_views(handle, address, size);
+        return buffer_views(handle, address, size, stride);
     }
     let Some((info, slot)) = find(handle) else { return };
     info.write(slot, false, |h| texture_srv(r, None, h));
@@ -501,6 +716,7 @@ pub fn render_target(resource: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIE
         d.Format = formats::view(d.Format, made);
         d
     });
+    crate::inspect::target_made(handle, r);
     // SAFETY: a view of our texture at a CPU handle of ours.
     unsafe { g.device.CreateRenderTargetView(t, desc.as_ref().map(|d| d as *const _), at) };
 }
@@ -513,7 +729,11 @@ pub fn depth_stencil(resource: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIE
     // SAFETY: the game's description, if any; a plain query on our texture.
     let (desc, made) = unsafe { (desc.as_ref().copied(), t.GetDesc().Format) };
     let mut d = desc.unwrap_or(D3D12_DEPTH_STENCIL_VIEW_DESC { ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default() });
+    let asked = d.Format;
     d.Format = formats::depth_target(if d.Format == DXGI_FORMAT_UNKNOWN { made } else { formats::view(d.Format, made) });
+    if crate::inspect::on() {
+        log::once(&format!("inspect dsv {:?}", (asked.0, made.0, d.Format.0, r.desc.Format.0)), &format!("inspect: depth view: game resource format {} view asked {} our texture {} view made {} ({}x{})", r.desc.Format.0, asked.0, made.0, d.Format.0, r.desc.Width, r.desc.Height));
+    }
     // SAFETY: a view of our texture at a CPU handle of ours.
     unsafe { g.device.CreateDepthStencilView(t, Some(&d), at) };
 }
@@ -610,6 +830,32 @@ pub fn copy(count: u32, dst: u64, src: u64, kind: D3D12_DESCRIPTOR_HEAP_TYPE) {
     }
     let views = kind == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     let pc_kind = if kind.0 > 3 { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER } else { kind };
+    // The console bytes go along (what the game reads back or copies on into its own tables), then each slot's
+    // token names its new place.
+    let size = di.size().min(si.size()) as usize;
+    for k in 0..count {
+        if let (Some(d), Some(s)) = (di.bytes(ds + k), si.bytes(ss + k)) {
+            // SAFETY: one slot's bytes between our heaps' committed memories.
+            unsafe { std::ptr::copy(s, d, size) };
+        }
+        di.mark(ds + k);
+    }
+    if crate::inspect::on() {
+        let mut b = BUFFERS.lock();
+        for k in 0..count {
+            match b.get(&(si.address, ss + k)).copied() {
+                Some(v) => b.insert((di.address, ds + k), v),
+                None => b.insert((di.address, ds + k), (u64::MAX, 0)),
+            };
+        }
+        let mut t = TEXTURE_VIEWS.lock();
+        for k in 0..count {
+            match t.get(&(si.address, ss + k)).copied() {
+                Some(v) => t.insert((di.address, ds + k), v),
+                None => t.remove(&(di.address, ds + k)),
+            };
+        }
+    }
     for second in if views { &[false, true][..] } else { &[false][..] } {
         if let (Some(d), Some(s)) = (di.handle(ds, *second), si.handle(ss, *second)) {
             // SAFETY: copies between CPU handles of ours, `count` slots each.
@@ -624,7 +870,7 @@ pub fn copy(count: u32, dst: u64, src: u64, kind: D3D12_DESCRIPTOR_HEAP_TYPE) {
 /// covered (the null slot is the next).
 pub fn bound(info: &Info) -> Option<(u32, u32, u32)> {
     match info.pc {
-        Pc::Visible { first, second, covered } => Some((first, second, covered)),
+        Pc::Visible { first, second, covered } => Some((first, second, covered + info.tables())),
         Pc::Cpu(_) => None,
     }
 }

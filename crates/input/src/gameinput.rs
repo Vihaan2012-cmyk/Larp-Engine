@@ -384,6 +384,11 @@ extern "system" fn get_gamepad_state(this: *mut Object<Reading>, out: *mut pad::
     }
 }
 
+/// `GameInputCreate`'s address, for the import hook.
+pub fn create_address() -> usize {
+    game_input_create as *const () as usize
+}
+
 #[unsafe(export_name = "GameInput_1")]
 extern "system" fn game_input_create(out: *mut *mut c_void) -> i32 {
     guard("GameInputCreate", E_INVALIDARG, || {

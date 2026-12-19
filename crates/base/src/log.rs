@@ -25,6 +25,11 @@ fn start_time() -> Instant {
     *T.get_or_init(Instant::now)
 }
 
+/// Time since the log started (the times its lines carry).
+pub fn since_start() -> std::time::Duration {
+    start_time().elapsed()
+}
+
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// A file beside larp.dll (and the log): `name` in the game's folder, whatever the game's current folder is.

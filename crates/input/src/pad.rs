@@ -187,5 +187,29 @@ pub fn sample() -> State {
     } else {
         crate::mouse::capture(false);
     }
+    s.buttons |= scripted();
     s
+}
+
+/// Test runs (`LARP_PRESS=A@38,MENU@45.5`): each button held for a fifth of a second at that many seconds after
+/// start, focused or not.
+fn scripted() -> u32 {
+    static PRESSES: std::sync::OnceLock<Vec<(u32, f64)>> = std::sync::OnceLock::new();
+    let presses = PRESSES.get_or_init(|| {
+        let names = [("A", A), ("B", B), ("X", X), ("Y", Y), ("MENU", MENU), ("VIEW", VIEW), ("UP", UP), ("DOWN", DOWN), ("LEFT", LEFT), ("RIGHT", RIGHT), ("LB", LB), ("RB", RB)];
+        std::env::var("LARP_PRESS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|p| {
+                let (name, at) = p.trim().split_once('@')?;
+                Some((names.iter().find(|n| n.0.eq_ignore_ascii_case(name))?.1, at.parse().ok()?))
+            })
+            .collect()
+    });
+    let now = base::log::since_start().as_secs_f64();
+    let held = presses.iter().filter(|&&(_, at)| now >= at && now < at + 0.2).fold(0, |b, &(button, _)| b | button);
+    if held != 0 {
+        base::log::once(&format!("press {now:.0}"), &format!("input: scripted buttons {held:#x} read by the game"));
+    }
+    held
 }

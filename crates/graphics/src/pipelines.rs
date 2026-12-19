@@ -245,7 +245,60 @@ pub fn graphics(g: Graphics, out: *mut *mut c_void) -> i32 {
         shaders.get(&if mesh { record.ms } else { record.vs }).map_or(0, |s| s.unit.setup.user_sgprs()),
         shaders.get(&record.ps).map_or(0, |s| s.unit.setup.user_sgprs()),
     ];
-    let name = format!("vs {:x} ms {:x} ps {:x}", record.vs, record.ms, record.ps);
+    let mut name = format!("vs {:x} ms {:x} ps {:x}", record.vs, record.ms, record.ps);
+    if crate::inspect::on() && std::env::var("LARP_STATE_NAMES").is_ok_and(|v| v == "1") {
+        let d = &g.state.depth;
+        name += &format!(
+            " [stencil {} pass {} func {} mask {:x} blend {}]",
+            d.StencilEnable.as_bool(),
+            d.FrontFace.StencilPassOp.0,
+            d.FrontFace.StencilFunc.0,
+            g.state.blend.RenderTarget[0].RenderTargetWriteMask,
+            g.state.blend.RenderTarget[0].BlendEnable.as_bool()
+        );
+    }
+    if crate::inspect::on() {
+        let st = &g.state;
+        let rt = st.blend.RenderTarget[0];
+        log::line(&format!(
+            "inspect: {name}: {} targets {:?}, blend {} src {} dst {} op {} alpha {}/{}/{} mask {:#x}, independent {}, alpha-to-coverage {}, sample mask {:#x}, cull {} fill {}, depth {} stencil {}",
+            st.targets,
+            &st.rtv[..st.targets.min(8) as usize].iter().map(|f| f.0).collect::<Vec<_>>(),
+            rt.BlendEnable.as_bool(), rt.SrcBlend.0, rt.DestBlend.0, rt.BlendOp.0, rt.SrcBlendAlpha.0, rt.DestBlendAlpha.0, rt.BlendOpAlpha.0,
+            rt.RenderTargetWriteMask, st.blend.IndependentBlendEnable.as_bool(), st.blend.AlphaToCoverageEnable.as_bool(), st.sample_mask,
+            st.raster.CullMode.0, st.raster.FillMode.0, st.depth.DepthEnable.as_bool(), st.depth.StencilEnable.as_bool()
+        ));
+        if std::env::var("LARP_SHOW").is_ok_and(|v| name.contains(v.as_str())) {
+            for k in [record.vs, record.ps] {
+                if let Some(sh) = shaders.get(&k) {
+                    let u = &sh.unit;
+                    if let Ok(program) = shader_compiler::decoder::Program::decode(&u.code, u.wave32) {
+                        let analysis = shader_compiler::cfg::Analysis::of(&program);
+                        let f = shader_compiler::lift::lift(&program, &analysis, u.vector_inputs, u.pixel);
+                        let path = base::log::beside(&format!("larp-program-{k:x}.txt"));
+                        let head = format!(
+                            "setup {:?}\ninputs (ISG1) {:?}\noutputs (OSG1) {:?}\n\n",
+                            u.setup,
+                            shader_compiler::corpus::declared(&u.inputs),
+                            shader_compiler::corpus::declared(&u.outputs)
+                        );
+                        let _ = std::fs::write(&path, format!("{head}{f}"));
+                        log::line(&format!("inspect: program {k:x} written to {}", path.display()));
+                    }
+                }
+            }
+        }
+        if st.depth.StencilEnable.as_bool() || st.depth.DepthEnable.as_bool() {
+            let d = &st.depth;
+            let face = |f: &D3D12_DEPTH_STENCILOP_DESC| format!("fail {} depthfail {} pass {} func {}", f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0);
+            log::once(&format!("inspect depth {name} {:?}", (d.StencilEnable.as_bool(), d.FrontFace.StencilPassOp.0, d.FrontFace.StencilFunc.0, d.BackFace.StencilPassOp.0)), &format!(
+                "inspect: {name} depth {} func {} write {} stencil {} rmask {:#x} wmask {:#x} front [{}] back [{}] dsv format {}",
+                d.DepthEnable.as_bool(), d.DepthFunc.0, d.DepthWriteMask.0, d.StencilEnable.as_bool(), d.StencilReadMask, d.StencilWriteMask, face(&d.FrontFace), face(&d.BackFace), st.dsv.0
+            ));
+        }
+        let inputs: Vec<String> = st.inputs.iter().map(|e| format!("{}{} fmt {} slot {} at {}", e.name, e.index, e.format.0, e.slot, e.offset)).collect();
+        log::once(&format!("inspect inputs {name}"), &format!("inspect: {name} inputs: {}", inputs.join(", ")));
+    }
     let pc = (|| -> Result<ID3D12PipelineState, String> {
         if !g.other.is_empty() {
             return Err(format!("stages {:?} are not translated", g.other));

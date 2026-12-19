@@ -73,6 +73,18 @@ pub struct Recorder {
     signals: Vec<(u64, u64)>,
     /// Waits on memory in this recording: address, comparison, reference.
     waits: Vec<(u64, D3D12_COMPARISON_FUNC, u64)>,
+    /// The game's render target handles bound now (`inspect`).
+    targets: Vec<u64>,
+    /// The first viewport and scissor rectangle set (`inspect`).
+    viewport: Option<D3D12_VIEWPORT>,
+    scissor: Option<RECT>,
+    painted: bool,
+    /// The game's first vertex buffer view (`inspect`).
+    vertex_view: Option<D3D12_VERTEX_BUFFER_VIEW>,
+    /// The game's depth target handle bound now (`inspect`).
+    depth: Option<u64>,
+    /// The game's index buffer view (`inspect`).
+    index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
 }
 
 /// The view heap slots for views of descriptors held in user dwords, handed out round the ring.
@@ -260,9 +272,35 @@ impl Recorder {
         let mut w = [0u32; abi::ROOT_DWORDS as usize];
         let b = if compute { &self.compute } else { &self.graphics };
         let heaps = [self.heaps[0].as_ref().map_or(0, |h| h.address), self.heaps[1].as_ref().map_or(0, |h| h.address)];
+        let mut staged: [Option<(u64, descriptors::Staged)>; 2] = [None, None];
         let reserved = if compute { bindings::COMPUTE_RESERVED } else { bindings::GRAPHICS_RESERVED };
         if let Some(sig) = &b.sig {
-            let (user, end) = bindings::user_data(sig, &b.values, reserved, stage, heaps);
+            // A table in the game's own memory (its bytes copied from heap slots) is staged: its views are copied
+            // into the bound heap's table area, and the program's heap words are moved so that the table's own
+            // address indexes them (buffers it follows through the bytes, which the GPU reads where the game
+            // put them).
+            let outside: Vec<u64> = b.values.values().filter_map(|v| match v {
+                Value::Table(a) if descriptors::find(*a).is_none() => Some(*a),
+                _ => None,
+            }).collect();
+            let inside = b.values.values().any(|v| matches!(v, Value::Table(a) if descriptors::find(*a).is_some()));
+            if !inside {
+                for &a in &outside {
+                    for (k, h) in self.heaps.iter().enumerate() {
+                        let Some(h) = h else { continue };
+                        if staged[k].is_some() {
+                            continue;
+                        }
+                        if let Some(st) = descriptors::stage(a, h) {
+                            staged[k] = Some((a, st));
+                        }
+                    }
+                }
+            } else if !outside.is_empty() {
+                log::once("mixed tables", "graphics: a draw binds tables in heaps and in the game's own memory (the latter read as null)");
+            }
+            let values = &b.values;
+            let (user, end) = bindings::user_data(sig, values, reserved, stage, heaps);
             if reads as usize > end + 2 {
                 log::once(&format!("reads {reads} > {end}"), &format!("graphics: a program reads {reads} user dwords, its root signature lays out {end} (+2 heap addresses)"));
             }
@@ -275,7 +313,7 @@ impl Recorder {
                 w[abi::INLINE_VIEWS as usize] = inline_base as u32;
                 heap::with(|h| {
                     for &(param, at) in &buffers {
-                        if let Some(Value::View(address)) = b.values.get(&param) {
+                        if let Some(Value::View(address)) = values.get(&param) {
                             let slot = (inline_base + 2 * at as i64) as u32;
                             descriptors::constant_view(h.views.cpu(slot), *address, 64 << 10);
                             descriptors::raw_view(h.views.cpu(slot + 1), *address, 64 << 10);
@@ -301,6 +339,19 @@ impl Recorder {
         let (first, _, covered) = self.heaps[1].as_deref().and_then(descriptors::bound).unwrap_or((nulls.2, 0, 0));
         w[abi::SAMPLER_INDEX as usize] = first;
         w[abi::SAMPLER_COUNT as usize] = covered;
+        if let Some((at, st)) = &staged[0] {
+            w[abi::RESOURCE_HEAP as usize] = *at as u32;
+            w[abi::RESOURCE_INDEX as usize] = st.first;
+            w[abi::RAW_VIEWS as usize] = st.first;
+            w[abi::CONSTANT_VIEWS as usize] = st.second;
+            w[abi::UAV_INDEX as usize] = st.second;
+            w[abi::RESOURCE_COUNT as usize] = st.count;
+        }
+        if let Some((at, st)) = &staged[1] {
+            w[abi::SAMPLER_HEAP as usize] = *at as u32;
+            w[abi::SAMPLER_INDEX as usize] = st.first;
+            w[abi::SAMPLER_COUNT as usize] = st.count;
+        }
         w[abi::LITERAL_SAMPLERS as usize] = crate::samplers::literal_base();
         if let Some(e) = exchange::get() {
             self.exchange_epoch = self.exchange_epoch.wrapping_add(1);
@@ -312,10 +363,172 @@ impl Recorder {
     }
 
     /// Sets the pipeline and every stage's words before a draw; false when the draw cannot run.
+    /// `LARP_INSPECT` with `LARP_STATS`: the first indexed draws of a counted pipeline, their indices and the
+    /// vertices they name (the 16-byte UI layout: positions at byte 8), as the CPU sees them.
+    fn show_indexed(&self, count: u32, first: u32, base: i32) {
+        static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let name = self.pipeline_name();
+        if !crate::inspect::stats::wanted(&name) || SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 40 {
+            return;
+        }
+        let (Some(ib), Some(vb)) = (self.index_view, self.vertex_view) else {
+            log::line(&format!("inspect: {name} indexed {count} from {first} base {base}: index buffer {:?} vertex buffer {:?}", self.index_view.map(|v| v.BufferLocation), self.vertex_view.map(|v| v.BufferLocation)));
+            return;
+        };
+        let wide = ib.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let step = if wide { 4 } else { 2 };
+        let n = count.min(12) as u64;
+        let Some(at) = memory::resolve(ib.BufferLocation + first as u64 * step) else { return };
+        // SAFETY: the game's index memory as the CPU sees it (mapped, as `resolve` found).
+        let idx: Vec<u32> = (0..n).map(|k| unsafe { if wide { *((at + 4 * k) as *const u32) } else { *((at + 2 * k) as *const u16) as u32 } }).collect();
+        let verts: Vec<String> = idx
+            .iter()
+            .map(|&i| {
+                let v = vb.BufferLocation + (base as i64 + i as i64) as u64 * vb.StrideInBytes as u64;
+                match memory::resolve(v + 8) {
+                    // SAFETY: as above, for vertex memory.
+                    Some(p) => unsafe { format!("({:.0},{:.0})", *(p as *const f32), *((p + 4) as *const f32)) },
+                    None => "?".into(),
+                }
+            })
+            .collect();
+        log::line(&format!("inspect: {name} indexed {count} from {first} base {base}: ib {:#x} vb {:#x} stride {} indices {idx:?} positions {}", ib.BufferLocation, vb.BufferLocation, vb.StrideInBytes, verts.join(" ")));
+    }
+
+    /// `LARP_INSPECT` with `LARP_STATS`: the first draws of a counted pipeline and the positions of their first
+    /// vertices (the 16-byte UI layout: positions at byte 8), as the CPU sees them.
+    fn show_vertices(&self, count: u32, first: u32) {
+        static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let name = self.pipeline_name();
+        if !crate::inspect::stats::wanted(&name) || SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 60 {
+            return;
+        }
+        let Some(vb) = self.vertex_view else { return };
+        let verts: Vec<String> = (0..count.min(12) as u64)
+            .map(|k| {
+                let v = vb.BufferLocation + (first as u64 + k) * vb.StrideInBytes as u64;
+                match memory::resolve(v + 8) {
+                    // SAFETY: the game's vertex memory as the CPU sees it (mapped, as `resolve` found).
+                    Some(p) => unsafe { format!("({:.0},{:.0})", *(p as *const f32), *((p + 4) as *const f32)) },
+                    None => "?".into(),
+                }
+            })
+            .collect();
+        log::line(&format!("inspect: {name} draws {count} from {first}: vb {:#x} stride {} positions {}", vb.BufferLocation, vb.StrideInBytes, verts.join(" ")));
+    }
+
+    fn pipeline_name(&self) -> String {
+        pipelines::of(self.pipeline_object as *mut c_void).map_or_else(|| format!("{:#x}", self.pipeline_object), |p| p.name.clone())
+    }
+
+    /// Logs, once per pipeline and reason, a draw or dispatch the PC cannot run, and counts them all.
+    fn left_out(&self, why: &str) {
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let name = pipelines::of(self.pipeline_object as *mut c_void).map_or_else(|| format!("{:#x}", self.pipeline_object), |p| p.name.clone());
+        log::once(&format!("left out {why} {name}"), &format!("graphics: work left out ({why}): pipeline {name} ({n} left out so far)"));
+    }
+
     fn draw_state(&mut self) -> bool {
-        let Some((Stage::Graphics { mesh }, Some(pso), reads)) = self.pipeline.clone() else { return false };
+        let (mesh, pso, reads) = match self.pipeline.clone() {
+            Some((Stage::Graphics { mesh }, Some(pso), reads)) => (mesh, pso, reads),
+            Some((Stage::Graphics { .. }, None, _)) => {
+                self.left_out("pipeline not built");
+                return false;
+            }
+            Some(_) => {
+                self.left_out("a compute pipeline set for a draw");
+                return false;
+            }
+            None => {
+                self.left_out("no pipeline");
+                return false;
+            }
+        };
         if self.graphics.sig.is_none() {
+            self.left_out("no root signature");
             return false;
+        }
+        crate::inspect::drawn(&self.targets, self.pipeline_object);
+        if crate::inspect::on() {
+            let name = pipelines::of(self.pipeline_object as *mut c_void).map_or_else(|| format!("{:#x}", self.pipeline_object), |p| p.name.clone());
+            let v = self.viewport.map(|v| format!("{}x{} at {},{} depth {}-{}", v.Width, v.Height, v.TopLeftX, v.TopLeftY, v.MinDepth, v.MaxDepth));
+            let sc = self.scissor.map(|r| format!("{},{}-{},{}", r.left, r.top, r.right, r.bottom));
+            if crate::inspect::skip(&name) {
+                return false;
+            }
+            if !self.painted && crate::inspect::paint(&name) {
+                self.painted = true;
+                for &h in &self.targets {
+                    if let Some(at) = descriptors::target(h) {
+                        // SAFETY: a clear of a bound target of ours.
+                        unsafe { self.pc.ClearRenderTargetView(at, &[1.0, 0.0, 0.0, 1.0], None) };
+                    }
+                }
+            }
+            if let (Some(v), true) = (self.vertex_view, crate::inspect::stats::wanted(&name)) {
+                let mut bytes = [0u8; 96];
+                if let Some(at) = memory::resolve(v.BufferLocation) {
+                    // SAFETY: the game's vertex memory as the CPU sees it (mapped, as `resolve` found).
+                    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), 96) };
+                }
+                let window = memory::windows::locate(v.BufferLocation).map(|(w, o)| format!("window {w:?} +{o:#x}"));
+                log::once(&format!("inspect vb {:#x}", v.BufferLocation), &format!("inspect: {name} vertices at {:#x} ({} bytes, stride {}) {window:?}: {:02x?}", v.BufferLocation, v.SizeInBytes, v.StrideInBytes, bytes));
+            }
+            if crate::inspect::stats::wanted(&name) {
+                if let Some(sig) = &self.graphics.sig {
+                    let mut parts = Vec::new();
+                    for (i, (param, seen)) in sig.params.iter().enumerate() {
+                        let value = match self.graphics.values.get(&(i as u32)) {
+                            Some(bindings::Value::View(a)) => {
+                                let mut f = [0f32; 16];
+                                if let Some(at) = memory::resolve(*a) {
+                                    // SAFETY: the game's constants as the CPU sees them (mapped, as `resolve` found).
+                                    unsafe { std::ptr::copy_nonoverlapping(at as *const f32, f.as_mut_ptr(), 16) };
+                                }
+                                format!("view {a:#x} {:?}", memory::windows::locate(*a).map(|(_, o)| o)) + &format!(" {f:?}")
+                            }
+                            Some(bindings::Value::Constants(w)) => format!("constants {:x?}", &w[..w.len().min(8)]),
+                            Some(bindings::Value::Table(a)) => {
+                                let mut w = [0u32; 32];
+                                if let Some(at) = memory::resolve(*a) {
+                                    // SAFETY: the game's table memory as the CPU sees it (mapped, as `resolve` found).
+                                    unsafe { std::ptr::copy_nonoverlapping(at as *const u32, w.as_mut_ptr(), 32) };
+                                }
+                                let heap = descriptors::find(*a).map(|(i, slot)| format!("heap {:#x} type {} count {} slot {slot}", i.address, i.desc.Type.0, i.desc.NumDescriptors));
+                                let bound = self.heaps[0].as_ref().map(|h| format!("{:#x}..+{}", h.address, h.desc.NumDescriptors));
+                                let mut cbs = String::new();
+                                for k in 0..4u64 {
+                                    if let Some(t) = descriptors::token_at(*a + 32 * k) {
+                                        if let Some(&(ba, bs)) = descriptors::BUFFERS.lock().get(&(t.heap as u64, t.slot)) {
+                                            let mut f = [0f32; 8];
+                                            let mut g = [0f32; 16];
+                                            if let Some(at) = memory::resolve(ba) {
+                                                // SAFETY: the game's constants as the CPU sees them (mapped, as `resolve` found).
+                                                unsafe {
+                                                    std::ptr::copy_nonoverlapping(at as *const f32, f.as_mut_ptr(), 8);
+                                                    if bs >= 0x1a0 {
+                                                        std::ptr::copy_nonoverlapping((at + 0x160) as *const f32, g.as_mut_ptr(), 16);
+                                                    }
+                                                }
+                                            }
+                                            cbs += &format!(" | slot {k}: buffer {ba:#x} ({bs} bytes) {f:?} @0x160 {g:?}");
+                                        }
+                                        if let Some(&(ta, w, h, f)) = descriptors::TEXTURE_VIEWS.lock().get(&(t.heap as u64, t.slot)) {
+                                            cbs += &format!(" | slot {k}: texture {ta:#x} {w}x{h} format {f}");
+                                        }
+                                    }
+                                }
+                                format!("table {a:#x} in {heap:?} (bound heap {bound:?}) {w:08x?}{cbs}")
+                            }
+                            None => "unset".into(),
+                        };
+                        parts.push(format!("{i}: {param:?}/{seen:?} {value}"));
+                    }
+                    log::once(&format!("inspect root {name}"), &format!("inspect: {name} root: {}", parts.join("; ")));
+                }
+            }
+            log::once(&format!("inspect draw {name}"), &format!("inspect: {name} draws with viewport {v:?}, scissor {sc:?}, topology {}, {} targets, depth target {:?}", self.topology.0, self.targets.len(), self.depth.map(|d| descriptors::target(d).is_some())));
         }
         if self.bound_pipeline != pso.as_raw() as usize {
             // SAFETY: our pipeline on our open list.
@@ -440,8 +653,23 @@ impl Recorder {
     }
 
     fn dispatch_state(&mut self, x: u32, y: u32) -> bool {
-        let Some((Stage::Compute, Some(pso), reads)) = self.pipeline.clone() else { return false };
+        let (pso, reads) = match self.pipeline.clone() {
+            Some((Stage::Compute, Some(pso), reads)) => (pso, reads),
+            Some((Stage::Compute, None, _)) => {
+                self.left_out("compute pipeline not built");
+                return false;
+            }
+            Some(_) => {
+                self.left_out("a graphics pipeline set for a dispatch");
+                return false;
+            }
+            None => {
+                self.left_out("no compute pipeline");
+                return false;
+            }
+        };
         if self.compute.sig.is_none() {
+            self.left_out("no compute root signature");
             return false;
         }
         if self.bound_pipeline != pso.as_raw() as usize {
@@ -505,6 +733,7 @@ fn reset_to(r: &mut Recorder, allocator: *mut c_void, pipeline: *mut c_void) -> 
     r.marks = crate::timing::Marks::fresh();
     r.pipeline = pipelines::of(pipeline).map(|p| (p.stage, p.pc.clone(), p.user));
     r.pipeline_object = pipeline as usize;
+    r.painted = false;
     r.start();
     0
 }
@@ -522,9 +751,14 @@ extern "system" fn clear_state(_this: *mut Object<List>, _pipeline: *mut c_void)
 extern "system" fn draw_instanced(this: *mut Object<List>, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
     with(this, "DrawInstanced", |r| {
         if r.draw_state() {
+            if crate::inspect::on() {
+                r.show_vertices(vertices, first_vertex);
+            }
             let id = r.begin("draw vertices x instances", [vertices, instances, 1]);
+            let q = crate::inspect::on().then(|| crate::inspect::stats::begin(&r.pc, &r.pipeline_name())).flatten();
             // SAFETY: a draw on our open list.
             unsafe { r.pc.DrawInstanced(vertices, instances, first_vertex, first_instance) };
+            crate::inspect::stats::end(&r.pc, q);
             r.finish(id);
         }
     })
@@ -533,9 +767,14 @@ extern "system" fn draw_instanced(this: *mut Object<List>, vertices: u32, instan
 extern "system" fn draw_indexed_instanced(this: *mut Object<List>, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
     with(this, "DrawIndexedInstanced", |r| {
         if r.draw_state() {
+            if crate::inspect::on() {
+                r.show_indexed(indices, first_index, base_vertex);
+            }
             let id = r.begin("draw indices x instances", [indices, instances, 1]);
+            let q = crate::inspect::on().then(|| crate::inspect::stats::begin(&r.pc, &r.pipeline_name())).flatten();
             // SAFETY: a draw on our open list.
             unsafe { r.pc.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance) };
+            crate::inspect::stats::end(&r.pc, q);
             r.finish(id);
         }
     })
@@ -719,6 +958,8 @@ extern "system" fn viewports(this: *mut Object<List>, count: u32, v: *const D3D1
             return;
         }
         // SAFETY: the game's viewports.
+        r.viewport = Some(unsafe { *v });
+        // SAFETY: the game's viewports.
         unsafe { r.pc.RSSetViewports(std::slice::from_raw_parts(v, count as usize)) };
     })
 }
@@ -728,6 +969,8 @@ extern "system" fn scissors(this: *mut Object<List>, count: u32, v: *const RECT)
         if v.is_null() || count == 0 || count > 16 {
             return;
         }
+        // SAFETY: the game's rectangles.
+        r.scissor = Some(unsafe { *v });
         // SAFETY: the game's rectangles.
         unsafe { r.pc.RSSetScissorRects(std::slice::from_raw_parts(v, count as usize)) };
     })
@@ -858,6 +1101,8 @@ extern "system" fn graphics_view(this: *mut Object<List>, index: u32, address: u
 extern "system" fn index_buffer(this: *mut Object<List>, view: *const D3D12_INDEX_BUFFER_VIEW) {
     with(this, "IASetIndexBuffer", |r| {
         // SAFETY: the game's view, or none.
+        r.index_view = unsafe { view.as_ref() }.copied();
+        // SAFETY: the game's view, or none.
         let v = unsafe { view.as_ref() }.map(|v| {
             let (pc, size) = memory::windows::pc_range(v.BufferLocation, v.SizeInBytes as u64);
             D3D12_INDEX_BUFFER_VIEW { BufferLocation: pc, SizeInBytes: size as u32, ..*v }
@@ -871,6 +1116,10 @@ extern "system" fn vertex_buffers(this: *mut Object<List>, start: u32, count: u3
     with(this, "IASetVertexBuffers", |r| {
         if count == 0 || count > 32 || start >= 32 {
             return;
+        }
+        if start == 0 && !views.is_null() {
+            // SAFETY: the game's views.
+            r.vertex_view = Some(unsafe { *views });
         }
         let pc: Option<Vec<D3D12_VERTEX_BUFFER_VIEW>> = (!views.is_null()).then(|| {
             // SAFETY: the game's views.
@@ -907,6 +1156,12 @@ extern "system" fn render_targets(this: *mut Object<List>, count: u32, targets: 
         if rtv.len() != count as usize {
             log::once("rtv unknown", "graphics: render targets outside every heap (left out)");
         }
+        r.depth = unsafe { depth.as_ref() }.copied();
+        r.targets = (0..count as usize)
+            .filter(|_| !targets.is_null())
+            // SAFETY: the game's handles, as read above.
+            .map(|k| unsafe { if single != 0 { *targets + k as u64 * descriptors::SIZES[2] as u64 } else { *targets.add(k) } })
+            .collect();
         // SAFETY: on our open list.
         unsafe { r.pc.OMSetRenderTargets(rtv.len() as u32, (!rtv.is_empty()).then_some(rtv.as_ptr()), false, dsv.as_ref().map(|d| d as *const _)) };
     })
@@ -1335,6 +1590,13 @@ fn make(kind: D3D12_COMMAND_LIST_TYPE, allocator: *mut c_void, pipeline: *mut c_
             trail: crate::trail::slot(),
             marks: crate::timing::Marks::default(),
             waits: Vec::new(),
+            targets: Vec::new(),
+            viewport: None,
+            scissor: None,
+            painted: false,
+            vertex_view: None,
+            depth: None,
+            index_view: None,
         },
     };
     let o = object::new(&KIND, &ours, state);

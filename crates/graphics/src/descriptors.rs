@@ -89,7 +89,7 @@ impl Info {
     /// game copies descriptors as bytes into tables of its own memory, and the token is how such a table finds its
     /// views again.
     fn mark(&self, slot: u32) {
-        if slot >= self.desc.NumDescriptors || self.size() < 32 {
+        if slot >= self.desc.NumDescriptors || self.size() < 16 || self.size() > 32 {
             return;
         }
         if crate::inspect::on() && std::env::var("LARP_SLOT").is_ok_and(|v| v == format!("{:x}:{slot:x}", self.address)) {
@@ -98,7 +98,7 @@ impl Info {
         }
         let token = Token { magic: TOKEN, heap: self.address as u32, slot, kind: self.desc.Type.0 as u32 };
         // SAFETY: the slot's second 16 bytes in our heap's committed memory.
-        unsafe { ((self.address + slot as u64 * self.size() as u64 + 16) as *mut Token).write_unaligned(token) };
+        unsafe { ((self.address + slot as u64 * self.size() as u64 + token_offset(self.size() as u64)) as *mut Token).write_unaligned(token) };
     }
 
     /// Copies `count` written shadow slots from `slot` (first or second views) to the shader-visible heap.
@@ -168,7 +168,18 @@ pub const TOKEN: u32 = 0x4450_524C;
 
 /// The token of the slot whose console bytes start at `at`, if one is there.
 pub fn token_at(at: u64) -> Option<Token> {
-    let p = memory::resolve(at + 16)?;
+    token_in(at, 32)
+}
+
+/// Where a slot's token lies: views (32 bytes) keep it in their second half, past the buffer descriptor;
+/// samplers (16 bytes) are all token (programs never read a sampler's bytes).
+fn token_offset(size: u64) -> u64 {
+    if size >= 32 { 16 } else { 0 }
+}
+
+/// The token of the `size`-byte slot whose console bytes start at `at`, if one is there.
+fn token_in(at: u64, size: u64) -> Option<Token> {
+    let p = memory::resolve(at + token_offset(size))?;
     // SAFETY: mapped memory, as `resolve` found.
     let t = unsafe { (p as *const Token).read_unaligned() };
     (t.magic == TOKEN).then_some(t)
@@ -280,7 +291,7 @@ pub fn stage(address: u64, bound: &Info) -> Option<Staged> {
     let mut tokens = Vec::new();
     let mut misses = 0;
     for k in 0..64u64 {
-        match token_at(address + k * size).filter(|t| t.kind == bound.desc.Type.0 as u32) {
+        match token_in(address + k * size, size).filter(|t| t.kind == bound.desc.Type.0 as u32) {
             Some(t) => {
                 tokens.extend(std::iter::repeat_n(None, misses));
                 tokens.push(Some(t));

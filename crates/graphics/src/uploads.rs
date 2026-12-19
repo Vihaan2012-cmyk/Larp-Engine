@@ -375,7 +375,42 @@ fn recording(kind: D3D12_COMMAND_LIST_TYPE) -> Option<Recorded> {
 
 /// The pending textures' copies as a closed list to run on `queue` (of `kind`) before the game's lists; the
 /// queue signals the recording's fence after it, so its memory is reused only once done.
+/// Textures the game mapped (`ID3D12Resource::Map`): it writes them from the CPU whenever it likes (a glyph
+/// cache), so they are brought in again every `MAPPED_EVERY` at most, by address and size.
+static MAPPED: Lock<Vec<(u64, u64)>> = Lock::new(Vec::new());
+const MAPPED_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The game mapped the texture `r`: brought in now and again from then on.
+pub fn mapped(r: &Resource) {
+    let span = (r.address, r.size);
+    {
+        let mut m = MAPPED.lock();
+        if !m.contains(&span) {
+            m.push(span);
+            log::line(&format!("graphics: texture at {:#x} ({}x{}, format {}) mapped: its memory is brought in every {} ms", r.address, r.desc.Width, r.desc.Height, r.desc.Format.0, MAPPED_EVERY.as_millis()));
+        }
+    }
+    written(r.address, r.size);
+}
+
+/// Marks the mapped textures pending when it is time.
+fn refresh_mapped() {
+    static LAST: Lock<Option<std::time::Instant>> = Lock::new(None);
+    {
+        let mut last = LAST.lock();
+        if last.is_some_and(|t| t.elapsed() < MAPPED_EVERY) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let spans = MAPPED.lock().clone();
+    for (address, size) in spans {
+        written(address, size);
+    }
+}
+
 pub fn flush(queue: &ID3D12CommandQueue, kind: D3D12_COMMAND_LIST_TYPE) -> Option<ID3D12CommandList> {
+    refresh_mapped();
     if kind != D3D12_COMMAND_LIST_TYPE_DIRECT && kind != D3D12_COMMAND_LIST_TYPE_COMPUTE {
         return None;
     }

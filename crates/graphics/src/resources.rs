@@ -291,7 +291,7 @@ extern "system" fn map(this: *mut Object<Resource>, _subresource: u32, _range: *
     guard("ID3D12Resource::Map", E_FAIL, || {
         let Some(r) = resource(this) else { return E_INVALIDARG };
         if !r.is_buffer() {
-            log::once("map texture", "graphics: Map of a texture (its console memory is given; the PC texture does not see CPU writes)");
+            crate::uploads::mapped(r);
         }
         let Some(cpu) = memory::resolve(r.address) else {
             log::once(&format!("map {:#x}", r.address), &format!("graphics: Map of a resource at {:#x}: no CPU memory there", r.address));

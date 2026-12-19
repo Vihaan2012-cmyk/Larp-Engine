@@ -515,7 +515,15 @@ impl Recorder {
                                             cbs += &format!(" | slot {k}: buffer {ba:#x} ({bs} bytes) {f:?} @0x160 {g:?}");
                                         }
                                         if let Some(&(ta, w, h, f)) = descriptors::TEXTURE_VIEWS.lock().get(&(t.heap as u64, t.slot)) {
-                                            cbs += &format!(" | slot {k}: texture {ta:#x} {w}x{h} format {f}");
+                                            // How much of the texture's console memory the CPU sees non-zero (data the game wrote
+                                            // there itself).
+                                            let mut nonzero = 0usize;
+                                            if let Some(p) = memory::resolve(ta) {
+                                                let n = (w as usize * h as usize).min(4 << 20);
+                                                // SAFETY: the texture's console memory as the CPU sees it (mapped, as `resolve` found).
+                                                nonzero = unsafe { std::slice::from_raw_parts(p as *const u8, n) }.iter().filter(|&&b| b != 0).count();
+                                            }
+                                            cbs += &format!(" | slot {k}: texture {ta:#x} {w}x{h} format {f} ({nonzero} non-zero bytes in its memory)");
                                         }
                                     }
                                 }

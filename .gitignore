@@ -20,3 +20,6 @@ crates/graphics/signatures.txt
 
 # Local tool state
 /.claude/
+
+# Other projects vendored for local tools (not ours to publish unless decided)
+/third_party/vicerpf/

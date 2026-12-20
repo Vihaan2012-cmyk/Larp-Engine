@@ -1,18 +1,19 @@
 //! Texture data the game writes into console memory (DirectStorage, movies, its own copies) brought into the PC
 //! textures placed there, on the GPU and once per burst of writes: a write marks the textures over it pending,
-//! and the next `ExecuteCommandLists` on a graphics or compute queue first runs a list of ours that brings each
+//! and the next `ExecuteCommandLists` on a graphics queue first runs a list of ours that brings each
 //! pending texture in:
 //! - a linear layout (the one `XGSuggestSwizzleMode` gives) is copied straight from the memory window (its rows
 //!   and levels are aligned as D3D12 copies want them);
-//! - a thin tiled layout is detiled by a compute program of ours (`shaders/detile.hlsl`) into a scratch buffer,
-//!   then copied;
-//! - anything else (3D tiled layouts, elements under 4 bytes, memory across two windows) is read on the CPU into
-//!   an upload buffer and copied.
+//! - anything else is read on the CPU into an upload buffer and copied. Thin tiled layouts can instead be
+//!   detiled by a compute program of ours (`shaders/detile.hlsl`) into a scratch buffer with `LARP_GPU_DETILE=1`:
+//!   that program now and then hangs the GPU (2026-12-20: about one start in two, DRED stopped in its first
+//!   dispatch; none in six starts detiling on the CPU).
 //!
 //! The texture goes from its layout to a copy destination and back (`Resource::layout`, as the game's barriers
 //! left it).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -50,24 +51,125 @@ pub fn xg_desc(d: &D3D12_RESOURCE_DESC1) -> ResourceDesc {
     }
 }
 
-/// The game wrote `[address, address + size)`: the textures there are brought in before the next lists run.
-pub fn written(address: u64, size: u64) {
+/// The textures over `[address, address + size)` and wherever its pages are mapped too (each held once).
+fn held_over(address: u64, size: u64) -> Vec<usize> {
     let mut held = resources::textures_held(address, size);
     for (a, n) in memory::pages::aliases(address, size) {
         held.extend(resources::textures_held(a, n));
     }
+    for &o in &held {
+        if let Some(r) = resources::of(o as *mut c_void)
+            && resources::watched(r)
+        {
+            log::line(&format!("watch: {:#x} written or filled at {address:#x}+{size:#x}", r.address));
+        }
+    }
+    held
+}
+
+/// Adds `o` to `list` unless it is there (then its extra hold is let go); whether it was added.
+fn hold_once(list: &mut Vec<usize>, o: usize) -> bool {
+    if list.contains(&o) {
+        object::release_ref(o as *mut c_void);
+        return false;
+    }
+    list.push(o);
+    true
+}
+
+/// The game wrote `[address, address + size)`: the textures there are brought in before the next lists run.
+pub fn written(address: u64, size: u64) {
+    let held = held_over(address, size);
     if held.is_empty() {
         return;
     }
     let mut p = PENDING.lock();
     for o in held {
-        if p.contains(&o) {
-            object::release_ref(o as *mut c_void);
-        } else {
-            p.push(o);
+        hold_once(&mut p, o);
+    }
+}
+
+/// Textures being filled piece by piece (streamed pages written, then mapped), with their last piece's time:
+/// each is brought in once, when its pieces have stopped coming for `SETTLE`.
+static SETTLING: Lock<Vec<(usize, std::time::Instant)>> = Lock::new(Vec::new());
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Pages under `[address, address + size)` were filled or mapped: the textures there are brought in once settled.
+/// The single textures over `[address, address + size)` the GPU does not draw into, each held once: a target's
+/// memory holds what the GPU drew, not what was streamed, and texture arrays are caches the GPU fills itself
+/// (bringing them in from memory as their pages changed hung the GPU, 2026-12-20).
+fn streamed_over(address: u64, size: u64) -> Vec<usize> {
+    let drawn = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    held_over(address, size)
+        .into_iter()
+        .filter(|&o| {
+            let keep = resources::of(o as *mut c_void).is_some_and(|r| (r.desc.Flags & drawn).0 == 0 && r.desc.DepthOrArraySize <= 1);
+            if !keep {
+                object::release_ref(o as *mut c_void);
+            }
+            keep
+        })
+        .collect()
+}
+
+/// A texture was placed over `[address, address + size)`: what the memory holds already is brought in before
+/// the next lists run (before any list that could copy into it). Block-compressed textures only: those are
+/// loaded images; others placed over memory are the GPU's scratch, which the game fills itself.
+pub fn made(address: u64, size: u64) {
+    let held: Vec<usize> = streamed_over(address, size)
+        .into_iter()
+        .filter(|&o| {
+            let keep = resources::of(o as *mut c_void).is_some_and(|r| crate::formats::compressed(r.desc.Format));
+            if !keep {
+                object::release_ref(o as *mut c_void);
+            }
+            keep
+        })
+        .collect();
+    let mut p = PENDING.lock();
+    for o in held {
+        hold_once(&mut p, o);
+    }
+}
+
+pub fn filled(address: u64, size: u64) {
+    let held = streamed_over(address, size);
+    if held.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut s = SETTLING.lock();
+    for o in held {
+        match s.iter_mut().find(|(t, _)| *t == o) {
+            Some(e) => {
+                e.1 = now;
+                object::release_ref(o as *mut c_void);
+            }
+            None => s.push((o, now)),
         }
     }
 }
+
+/// Moves the settled textures to the pending ones.
+fn settle() {
+    let now = std::time::Instant::now();
+    let done: Vec<usize> = {
+        let mut s = SETTLING.lock();
+        let (done, wait): (Vec<_>, Vec<_>) = s.drain(..).partition(|(_, t)| now.duration_since(*t) >= SETTLE);
+        *s = wait;
+        done.into_iter().map(|(o, _)| o).collect()
+    };
+    if done.is_empty() {
+        return;
+    }
+    let mut p = PENDING.lock();
+    for o in done {
+        hold_once(&mut p, o);
+    }
+}
+
+/// Most bytes of textures one recording brings in: the rest wait for the next (upload memory stays bounded).
+const BUDGET: u64 = 256 << 20;
 
 pub(crate) struct Tools {
     pub root: ID3D12RootSignature,
@@ -195,8 +297,131 @@ fn global(list: &ID3D12GraphicsCommandList7) {
     unsafe { list.Barrier(&[group]) };
 }
 
+/// The texture pack `larp-textures` made (`LARP_TEXTURE_PACK`, else `out\textures.pack` above the game
+/// folder, else beside the game); `LARP_TEXTURE_PACK=0` leaves it unused.
+fn texture_pack() -> Option<&'static pipelines::pack::Pack> {
+    static PACK: OnceLock<Option<pipelines::pack::Pack>> = OnceLock::new();
+    PACK.get_or_init(|| {
+        let path = match std::env::var_os("LARP_TEXTURE_PACK") {
+            Some(p) if p == "0" => return None,
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                let game = std::env::current_exe().ok()?.parent()?.to_path_buf();
+                [game.join("..").join("out").join("textures.pack"), game.join("textures.pack")].into_iter().find(|p| p.exists())?
+            }
+        };
+        match pipelines::pack::Pack::open_read(&path) {
+            Ok(p) => {
+                log::line(&format!("uploads: texture pack {} with {} textures", path.display(), p.len()));
+                Some(p)
+            }
+            Err(e) => {
+                log::line(&format!("uploads: texture pack {} not opened: {e}", path.display()));
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+static PACK_HITS: AtomicU64 = AtomicU64::new(0);
+static PACK_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// `r`'s texels from the texture pack, made before play from the same console bytes: the record, and where
+/// each subresource starts in it with its row bytes (`textures::packed`).
+fn from_pack(r: &Resource, layout: &Layout, console: &[u8]) -> Option<(Vec<u8>, Vec<(usize, usize)>)> {
+    let pack = texture_pack()?;
+    let d = &r.desc;
+    let key = textures::packed::key(console, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0 as u32);
+    let Some(blob) = pack.get(textures::packed::TAG, key) else {
+        let n = PACK_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            log::line(&format!("uploads: {n} textures not in the texture pack (latest {}x{}x{} format {} levels {} layout {:#x} at {:#x})", d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.MipLevels, d.Layout.0, r.address));
+        }
+        return None;
+    };
+    let sizes = textures::packed::sizes(layout);
+    let Some(blob) = textures::packed::unpack(&blob, sizes.iter().sum()) else {
+        log::once("pack size", &format!("uploads: a texture pack record did not unpack to the {} bytes expected: not used", sizes.iter().sum::<usize>()));
+        return None;
+    };
+    let bytes = layout.element().0 as usize;
+    let mut places = Vec::with_capacity(sizes.len());
+    let mut at = 0;
+    for (sub, n) in sizes.iter().enumerate() {
+        places.push((at, layout.extent(sub as u32).map_or(0, |(w, _, _)| w as usize * bytes)));
+        at += n;
+    }
+    let n = PACK_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        log::line(&format!("uploads: {n} textures copied from the texture pack (latest {}x{} format {} at {:#x})", d.Width, d.Height, d.Format.0, r.address));
+    }
+    Some((blob, places))
+}
+
+/// Copies a subresource's tight rows (`place`: where it starts in `blob`, and its row bytes) into rows
+/// `pitch` bytes apart, `rows` rows a slice, `depth` slices.
+///
+/// # Safety
+/// `to` must have room for the footprint.
+unsafe fn copy_rows(blob: &[u8], (start, row): (usize, usize), to: *mut u8, pitch: u32, rows: u32, depth: u32) -> bool {
+    let need = start + row * rows as usize * depth as usize;
+    if need > blob.len() || row > pitch as usize {
+        return false;
+    }
+    for k in 0..(rows * depth) as usize {
+        // SAFETY: inside the blob (checked) and the caller's footprint.
+        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr().add(start + k * row), to.add(k * pitch as usize), row) };
+    }
+    true
+}
+
+/// Nanoseconds spent reading console bytes on the CPU.
+static READ_NS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Times {
+    textures: u64,
+    bytes: u64,
+    ns: u64,
+    longest: u64,
+}
+
+impl Times {
+    fn add(&mut self, textures: u64, bytes: u64, ns: u64) {
+        self.textures += textures;
+        self.bytes += bytes;
+        self.ns += ns;
+        self.longest = self.longest.max(ns);
+    }
+}
+
+static TIMES: base::sync::Lock<Times> = base::sync::Lock::new(Times { textures: 0, bytes: 0, ns: 0, longest: 0 });
+
+/// Textures brought in since the last call, for the frame rate line.
+pub fn summary() -> String {
+    let t = std::mem::take(&mut *TIMES.lock());
+    let waiting = PENDING.lock().len();
+    format!(
+        "uploads {} textures ({} MiB) in {} ms (longest {} ms), {waiting} waiting; texture pack {} hits, {} misses",
+        t.textures,
+        t.bytes >> 20,
+        t.ns / 1_000_000,
+        t.longest / 1_000_000,
+        PACK_HITS.load(Ordering::Relaxed),
+        PACK_MISSES.load(Ordering::Relaxed)
+    )
+}
+
 /// The console bytes of `[address, address + size)` gathered on the CPU (pages one by one; unmapped read zero).
 fn console_bytes(address: u64, size: u64) -> Vec<u8> {
+    let started = std::time::Instant::now();
+    let v = gather(address, size);
+    READ_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    v
+}
+
+fn gather(address: u64, size: u64) -> Vec<u8> {
     let mut v = vec![0u8; size as usize];
     let mut done = 0u64;
     while done < size {
@@ -204,11 +429,55 @@ fn console_bytes(address: u64, size: u64) -> Vec<u8> {
         let n = (PAGE - at % PAGE).min(size - done);
         if let Some(p) = memory::resolve(at) {
             // SAFETY: CPU memory behind `at`, `n` bytes of it (inside one page or one region).
-            unsafe { std::ptr::copy_nonoverlapping(p as *const u8, v[done as usize..].as_mut_ptr(), n as usize) };
+            unsafe { read_uncached(p as *const u8, v[done as usize..].as_mut_ptr(), n as usize) };
         }
         done += n;
     }
     v
+}
+
+/// Copies `n` bytes from memory the CPU does not cache (video memory over Resizable BAR, write-combined system
+/// memory), where plain loads go one at a time across the bus: streaming loads (`movntdqa`) fetch whole lines.
+///
+/// # Safety
+/// `from` readable and `to` writable for `n` bytes.
+unsafe fn read_uncached(from: *const u8, to: *mut u8, n: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: as the caller promised; SSE4.1 is there.
+        unsafe { read_streaming(from, to, n) };
+        return;
+    }
+    // SAFETY: as the caller promised.
+    unsafe { std::ptr::copy_nonoverlapping(from, to, n) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn read_streaming(from: *const u8, to: *mut u8, n: usize) {
+    use std::arch::x86_64::{__m128i, _mm_stream_load_si128, _mm_storeu_si128};
+    let head = (from.align_offset(16)).min(n);
+    // SAFETY: inside the caller's ranges throughout; the streamed loads are 16-byte aligned.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        let mut k = head;
+        while k + 64 <= n {
+            let a = _mm_stream_load_si128(from.add(k) as *const __m128i);
+            let b = _mm_stream_load_si128(from.add(k + 16) as *const __m128i);
+            let c = _mm_stream_load_si128(from.add(k + 32) as *const __m128i);
+            let d = _mm_stream_load_si128(from.add(k + 48) as *const __m128i);
+            _mm_storeu_si128(to.add(k) as *mut __m128i, a);
+            _mm_storeu_si128(to.add(k + 16) as *mut __m128i, b);
+            _mm_storeu_si128(to.add(k + 32) as *mut __m128i, c);
+            _mm_storeu_si128(to.add(k + 48) as *mut __m128i, d);
+            k += 64;
+        }
+        while k + 16 <= n {
+            _mm_storeu_si128(to.add(k) as *mut __m128i, _mm_stream_load_si128(from.add(k) as *const __m128i));
+            k += 16;
+        }
+        std::ptr::copy_nonoverlapping(from.add(k), to.add(k), n - k);
+    }
 }
 
 fn subresource(t: &ID3D12Resource, sub: u32) -> D3D12_TEXTURE_COPY_LOCATION {
@@ -219,8 +488,16 @@ fn footprint(b: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12
     D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::ManuallyDrop::new(Some(b.clone())), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f } }
 }
 
+fn gpu_detile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GPU_DETILE").is_ok_and(|v| v == "1"))
+}
+
 /// Records what brings texture `r` in.
-fn record(list: &ID3D12GraphicsCommandList7, r: &Resource, t: &Tools, keep: &mut Vec<ID3D12Resource>) -> Result<(), String> {
+fn record(list: &ID3D12GraphicsCommandList7, r: &Resource, t: &Tools, keep: &mut Vec<ID3D12Resource>, work: &mut Vec<String>) -> Result<(), String> {
+    if resources::watched(r) {
+        log::line(&format!("watch: {:#x} brought in", r.address));
+    }
     let texture = r.texture().ok_or("not a texture")?.clone();
     let g = gpu().ok_or("no card")?;
     let layout = Layout::new(&xg_desc(&r.desc)).ok_or("no console layout for it")?;
@@ -248,11 +525,15 @@ fn record(list: &ID3D12GraphicsCommandList7, r: &Resource, t: &Tools, keep: &mut
                 // SAFETY: a copy from our window into our texture on our open list.
                 unsafe { list.CopyTextureRegion(&subresource(&texture, sub), 0, 0, 0, &footprint(&w, fp), None) };
             }
-            Some(s @ Source::Tiled { offset, width, height, block_log2, .. }) if one_window && t.detile.is_some() && bytes <= SCRATCH => {
+            Some(s @ Source::Tiled { offset, width, height, block_log2, pitch_blocks, block_height, .. }) if one_window && t.detile.is_some() && bytes <= SCRATCH && gpu_detile() => {
                 let block = 1u64 << block_log2;
                 let base = r.address - r.address % block;
                 let pbx = (r.address % block) as u32;
                 let (_, at) = memory::windows::locate(base + offset).ok_or("no window")?;
+                let span = (pitch_blocks as u64 * height.div_ceil(block_height) as u64) << block_log2;
+                let pages = (base + offset) / PAGE..(base + offset + span).div_ceil(PAGE);
+                let unmapped = pages.clone().filter(|&p| memory::resolve(p * PAGE).is_none()).count();
+                work.push(format!("detile {:#x} sub {sub} {width}x{height} format {} reads {:#x}+{span:#x} ({unmapped} of {} pages unmapped)", r.address, r.desc.Format.0, base + offset, pages.count()));
                 let Some(words) = detile_words((base >> 32) as u32, at as u32, t.scratch_view, &s, pbx, f.Footprint.RowPitch) else {
                     cpu.push(sub);
                     continue;
@@ -276,7 +557,9 @@ fn record(list: &ID3D12GraphicsCommandList7, r: &Resource, t: &Tools, keep: &mut
         }
     }
     if !cpu.is_empty() {
+        work.push(format!("read {:#x} {}x{}x{} format {} layout {:#x}: {} of {count} levels on the CPU ({} bytes)", r.address, r.desc.Width, r.desc.Height, r.desc.DepthOrArraySize, r.desc.Format.0, r.desc.Layout.0, cpu.len(), layout.size()));
         let bytes = console_bytes(r.address, layout.size());
+        let packed = from_pack(r, &layout, &bytes);
         let total: u64 = cpu.iter().map(|&s| fps[s as usize].Footprint.RowPitch as u64 * rows[s as usize] as u64 * fps[s as usize].Footprint.Depth as u64 + 512).sum();
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let mut desc = memory::regions::buffer_desc(total.max(1));
@@ -293,8 +576,15 @@ fn record(list: &ID3D12GraphicsCommandList7, r: &Resource, t: &Tools, keep: &mut
                 let mut f = fps[sub as usize];
                 f.Offset = at;
                 let slice = f.Footprint.RowPitch * rows[sub as usize];
-                if layout.read(bytes.as_ptr(), sub, (p as *mut u8).add(at as usize), f.Footprint.RowPitch, slice) {
+                let to = (p as *mut u8).add(at as usize);
+                let copied = match &packed {
+                    Some((blob, places)) => copy_rows(blob, places[sub as usize], to, f.Footprint.RowPitch, rows[sub as usize], f.Footprint.Depth),
+                    None => layout.read(bytes.as_ptr(), sub, to, f.Footprint.RowPitch, slice),
+                };
+                if copied {
                     list.CopyTextureRegion(&subresource(&texture, sub), 0, 0, 0, &footprint(&staging, f), None);
+                } else {
+                    log::once(&format!("unread {:#x} {sub}", r.address), &format!("graphics: texture at {:#x} ({}x{} format {}) level {sub} not read from its console layout (left as it was)", r.address, r.desc.Width, r.desc.Height, r.desc.Format.0));
                 }
                 at = (at + slice as u64 * f.Footprint.Depth as u64).next_multiple_of(512);
             }
@@ -344,6 +634,10 @@ struct Recorded {
     value: u64,
     keep: Vec<ID3D12Resource>,
     held: Vec<usize>,
+    /// What it does, for a report if the device is lost.
+    work: Vec<String>,
+    /// Whether its queue signals `fence` after it (`ran`): until then it is not reused.
+    signalled: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; recordings are behind a lock.
@@ -355,13 +649,14 @@ static IN_FLIGHT: Lock<Vec<(i32, Recorded)>> = Lock::new(Vec::new());
 fn recording(kind: D3D12_COMMAND_LIST_TYPE) -> Option<Recorded> {
     let mut flight = IN_FLIGHT.lock();
     // SAFETY: plain fence queries.
-    if let Some(i) = flight.iter().position(|(k, r)| *k == kind.0 && unsafe { r.fence.GetCompletedValue() } >= r.value) {
+    if let Some(i) = flight.iter().position(|(k, r)| *k == kind.0 && r.signalled && unsafe { r.fence.GetCompletedValue() } >= r.value) {
         let (_, mut r) = flight.remove(i);
         for &o in &r.held {
             object::release_ref(o as *mut c_void);
         }
         r.held.clear();
         r.keep.clear();
+        r.work.clear();
         return Some(r);
     }
     drop(flight);
@@ -370,14 +665,13 @@ fn recording(kind: D3D12_COMMAND_LIST_TYPE) -> Option<Recorded> {
     unsafe {
         let allocator: ID3D12CommandAllocator = g.device.CreateCommandAllocator(kind).ok()?;
         let list: ID3D12GraphicsCommandList7 = g.device.CreateCommandList(0, kind, &allocator, None).ok()?;
+        let _ = list.SetName(&windows::core::HSTRING::from(format!("uploads type {}", kind.0)));
         list.Close().ok()?;
         let fence: ID3D12Fence = g.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-        Some(Recorded { allocator, list, fence, value: 0, keep: Vec::new(), held: Vec::new() })
+        Some(Recorded { allocator, list, fence, value: 0, keep: Vec::new(), held: Vec::new(), work: Vec::new(), signalled: false })
     }
 }
 
-/// The pending textures' copies as a closed list to run on `queue` (of `kind`) before the game's lists; the
-/// queue signals the recording's fence after it, so its memory is reused only once done.
 /// Textures the game mapped (`ID3D12Resource::Map`): it writes them from the CPU whenever it likes (a glyph
 /// cache), so they are brought in again every `MAPPED_EVERY` at most, by address and size.
 static MAPPED: Lock<Vec<(u64, u64)>> = Lock::new(Vec::new());
@@ -425,9 +719,14 @@ fn refresh_mapped() {
     }
 }
 
-pub fn flush(queue: &ID3D12CommandQueue, kind: D3D12_COMMAND_LIST_TYPE) -> Option<ID3D12CommandList> {
+/// The pending textures' copies as a closed list to run on a queue of `kind` before the game's lists (`ran`
+/// then has the queue signal its fence, so its memory is reused only once done).
+pub fn flush(kind: D3D12_COMMAND_LIST_TYPE) -> Option<ID3D12CommandList> {
     refresh_mapped();
-    if kind != D3D12_COMMAND_LIST_TYPE_DIRECT && kind != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+    settle();
+    // Graphics queues only: a texture's layouts (as the game's barriers left them) may be ones a compute list
+    // cannot change, and a list that tries removes the device.
+    if kind != D3D12_COMMAND_LIST_TYPE_DIRECT {
         return None;
     }
     if PENDING.lock().is_empty() {
@@ -445,30 +744,99 @@ pub fn flush(queue: &ID3D12CommandQueue, kind: D3D12_COMMAND_LIST_TYPE) -> Optio
     }
     // SAFETY: binds our heaps on our open list.
     crate::heap::with(|h| unsafe { rec.list.SetDescriptorHeaps(&[Some(h.views.heap.clone()), Some(h.samplers.heap.clone())]) });
+    let started = std::time::Instant::now();
+    let read_before = READ_NS.load(Ordering::Relaxed);
+    let (mut count, mut later) = (0u64, 0u64);
+    let mut spent = 0u64;
     for o in pending {
+        let size = resources::of(o as *mut c_void).map_or(0, |r| r.size);
+        if spent > 0 && spent + size > BUDGET {
+            hold_once(&mut PENDING.lock(), o);
+            later += 1;
+            continue;
+        }
+        spent += size;
+        count += 1;
         if let Some(r) = resources::of(o as *mut c_void)
-            && let Err(why) = record(&rec.list, r, t, &mut rec.keep)
+            && let Err(why) = record(&rec.list, r, t, &mut rec.keep, &mut rec.work)
         {
             log::once(&format!("upload {:#x}", r.address), &format!("graphics: texture at {:#x} ({}x{} format {}) not brought in: {why}", r.address, r.desc.Width, r.desc.Height, r.desc.Format.0));
         }
         rec.held.push(o);
     }
-    // SAFETY: closes our list; the queue signals the fence after what is queued with it.
+    let took = started.elapsed();
+    let read = (READ_NS.load(Ordering::Relaxed) - read_before) / 1_000_000;
+    TIMES.lock().add(count, spent, took.as_nanos() as u64);
+    if took.as_millis() >= 30 {
+        log::line(&format!(
+            "uploads: {count} textures ({} MiB) recorded in {} ms on the submit thread ({read} ms reading console bytes), {later} left for the next submission",
+            spent >> 20,
+            took.as_millis()
+        ));
+    }
+    // SAFETY: closes our list; `ran` has the queue signal the fence after it.
     let list = unsafe {
         if rec.list.Close().is_err() {
             return None;
         }
         rec.value += 1;
-        let _ = queue.Signal(&rec.fence, rec.value);
+        rec.signalled = false;
         rec.list.cast::<ID3D12CommandList>().ok()
     };
+    {
+        let mut last = LAST.lock();
+        last.push((kind.0, rec.value, rec.work.clone()));
+        if last.len() > 4 {
+            last.remove(0);
+        }
+    }
+    static REPORT: std::sync::Once = std::sync::Once::new();
+    REPORT.call_once(|| base::gpu::on_removal(report));
     IN_FLIGHT.lock().push((kind.0, rec));
     list
+}
+
+/// The queue of `kind` was given the recordings `flush` made for it: it signals their fences after them, and only
+/// then may they be reused (a signal queued before the list ran let its allocator be reset under it).
+pub fn ran(queue: &ID3D12CommandQueue, kind: D3D12_COMMAND_LIST_TYPE) {
+    for (k, r) in IN_FLIGHT.lock().iter_mut() {
+        if *k == kind.0 && !r.signalled {
+            // SAFETY: a signal on the queue the recording was given to.
+            let _ = unsafe { queue.Signal(&r.fence, r.value) };
+            r.signalled = true;
+        }
+    }
+}
+
+/// The last recordings' work (list type, submission, what each did), for `report`.
+static LAST: Lock<Vec<(i32, u64, Vec<String>)>> = Lock::new(Vec::new());
+
+/// Once the device is lost: what the last upload recordings did.
+fn report() {
+    for (kind, n, work) in LAST.lock().iter() {
+        log::line(&format!("graphics: uploads type {kind} submission {n}: {} steps", work.len()));
+        for w in work.iter().take(12) {
+            log::line(&format!("graphics:   {w}"));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncached_reads_copy_every_byte() {
+        let from: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+        for start in 0..20 {
+            for n in [0, 1, 15, 16, 17, 63, 64, 65, 200, 900] {
+                let mut to = vec![0u8; n];
+                // SAFETY: both ranges inside the vectors.
+                unsafe { super::read_uncached(from.as_ptr().add(start), to.as_mut_ptr(), n) };
+                assert_eq!(&to[..], &from[start..start + n]);
+            }
+        }
+    }
 
     /// The detile program's address math, as the shader does it, against `textures::tiling`.
     #[test]

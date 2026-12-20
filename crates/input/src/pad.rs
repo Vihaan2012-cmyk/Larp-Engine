@@ -1,7 +1,9 @@
 //! The gamepad's state now: controllers merged, then the keyboard and mouse.
 //!
-//! Keys: WASD left stick, IJKL right stick, arrows d-pad, Enter/Space A, Backspace B, R X, F Y, Q/E bumpers,
-//! Z/C and the mouse buttons triggers, Shift/V stick clicks, Esc Menu, Tab View.
+//! Keys: WASD left stick, the mouse right stick (its wheel up and down), Enter and Shift A, Backspace and R B,
+//! Space X, F Y, Q and Tab LB, E RB, the right and left buttons the triggers, Ctrl and C (or the middle button)
+//! the stick clicks, Esc and P Menu, V and M View, arrows the d-pad.
+//! The mouse aims once the window is clicked; Alt lets the cursor go.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -86,16 +88,16 @@ fn stick(v: i16) -> f32 {
 }
 
 const KEY_BUTTONS: &[(u32, &[u8])] = &[
-    (A, &[0x0D, 0x20]),
-    (B, &[0x08]),
-    (X, &[b'R']),
+    (A, &[0x0D, 0x10]),
+    (B, &[0x08, b'R']),
+    (X, &[0x20]),
     (Y, &[b'F']),
-    (LB, &[b'Q']),
+    (LB, &[b'Q', 0x09]),
     (RB, &[b'E']),
-    (LS, &[0x10]),
-    (RS, &[b'V']),
-    (MENU, &[0x1B]),
-    (VIEW, &[0x09]),
+    (LS, &[0x11]),
+    (RS, &[b'C', 0x04]),
+    (MENU, &[0x1B, b'P']),
+    (VIEW, &[b'V', b'M']),
     (UP, &[0x26]),
     (DOWN, &[0x28]),
     (LEFT, &[0x25]),
@@ -152,43 +154,88 @@ pub fn sample() -> State {
             s.right_x = pick(s.right_x, stick(i(12)));
             s.right_y = pick(s.right_y, stick(i(14)));
         }
+        if s != State::default() {
+            base::device::used_keyboard(false);
+        }
     }
+    let pad = s;
     if focused() {
+        let aiming = grabbed();
         for &(b, keys) in KEY_BUTTONS {
             if keys.iter().any(|&k| down(k)) {
                 s.buttons |= b;
             }
         }
-        if down(b'Z') || down(0x02) {
+        if aiming && down(0x02) {
             s.left_trigger = 1.0;
         }
-        if down(b'C') || down(0x01) {
+        if aiming && down(0x01) {
             s.right_trigger = 1.0;
         }
         let axis = |minus: u8, plus: u8| (down(plus) as i32 - down(minus) as i32) as f32;
-        let (lx, ly, rx, ry) = (axis(b'A', b'D'), axis(b'S', b'W'), axis(b'J', b'L'), axis(b'K', b'I'));
+        let (lx, ly) = (axis(b'A', b'D'), axis(b'S', b'W'));
         if lx != 0.0 || ly != 0.0 {
             (s.left_x, s.left_y) = (lx, ly);
         }
-        if rx != 0.0 || ry != 0.0 {
-            (s.right_x, s.right_y) = (rx, ry);
-        }
         let (mx, my, wheel) = mouse_motion();
+        let (mx, my) = if aiming { (mx, my) } else { (0.0, 0.0) };
+        let my = my + wheel_push(wheel);
         if mx != 0.0 || my != 0.0 {
             (s.right_x, s.right_y) = ((s.right_x + mx).clamp(-1.0, 1.0), (s.right_y + my).clamp(-1.0, 1.0));
         }
-        // The wheel steps through weapons and lists: the d-pad's left and right for a notch.
-        match wheel.signum() {
-            1 => s.buttons |= RIGHT,
-            -1 => s.buttons |= LEFT,
-            _ => {}
+        if s != pad {
+            base::device::used_keyboard(true);
         }
-        crate::mouse::capture(true);
+        crate::mouse::capture(GRAB.load(std::sync::atomic::Ordering::Relaxed) != FREE);
     } else {
+        GRAB.store(FREE, std::sync::atomic::Ordering::Relaxed);
         crate::mouse::capture(false);
     }
     s.buttons |= scripted();
+    let held: Vec<u8> = crate::mouse::scripted().iter().map(|k| k.virtual_key).collect();
+    for &(b, keys) in KEY_BUTTONS {
+        if keys.iter().any(|k| held.contains(k)) {
+            s.buttons |= b;
+        }
+    }
     s
+}
+
+/// The mouse's hold on the cursor: free, taken by a click still held down, or aiming.
+static GRAB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(FREE);
+const FREE: u8 = 0;
+const TAKING: u8 = 1;
+const AIMING: u8 = 2;
+
+/// Whether the mouse aims (the cursor held in the window, hidden): from a click in the focused window (once its
+/// buttons are let go, so the click is not passed on) until Alt is held or the focus leaves.
+fn grabbed() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let clicked = down(0x01) || down(0x02);
+    let next = match GRAB.load(Relaxed) {
+        _ if down(0x12) => FREE,
+        FREE if clicked => TAKING,
+        TAKING if !clicked => AIMING,
+        g => g,
+    };
+    GRAB.store(next, Relaxed);
+    next == AIMING
+}
+
+/// The wheel's notches as the right stick pushed up or down, a twentieth of a second a notch.
+fn wheel_push(notches: i64) -> f32 {
+    use base::sync::Lock;
+    static HELD: Lock<Option<(f32, std::time::Instant)>> = Lock::new(None);
+    let now = std::time::Instant::now();
+    let mut held = HELD.lock();
+    if notches != 0 {
+        let from = held.filter(|&(d, until)| d == notches.signum() as f32 && until > now).map_or(now, |(_, until)| until);
+        *held = Some((notches.signum() as f32, from + std::time::Duration::from_millis(50 * notches.unsigned_abs())));
+    }
+    match *held {
+        Some((d, until)) if until > now => d,
+        _ => 0.0,
+    }
 }
 
 /// Test runs (`LARP_PRESS=A@38,MENU@45.5`): each button held for a fifth of a second at that many seconds after

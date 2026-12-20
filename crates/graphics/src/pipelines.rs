@@ -1,7 +1,12 @@
 //! Pipeline state objects and root signatures. A pipeline's programs and the driver's build of it come from
 //! the pack `larp-build` made before play (`pipelines`): the game's description becomes the same record the
 //! build listed, its programs are found by what they are, and the driver loads its own blob of the pipeline.
-//! A pipeline missing from the pack is compiled and built now (slow, logged) and added to the pack.
+//! A pipeline missing from the pack is compiled and built (slow, logged) and added to the pack.
+//!
+//! A graphics pipeline is built off the game's thread (`Built`): the game gets its object at once and builder
+//! threads take the pipelines in the order made. A list that draws with one not yet built leaves that draw out
+//! and moves the build to the front. The game's loading makes pipelines on a few workers and waits for them,
+//! and its watchdog ends the game when a frame takes too long; the driver's build of one can take seconds.
 //!
 //! Every pipeline shares one PC root signature (`Service::driver.root`); the game's root signatures only say
 //! how the console's driver lays out user data (`bindings`).
@@ -9,7 +14,9 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -91,11 +98,127 @@ pub enum Stage {
 pub struct Pipeline {
     packet: [u32; 8],
     pub stage: Stage,
-    pub pc: Option<ID3D12PipelineState>,
+    pub pc: Arc<Built>,
     pub topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     /// The user dwords each stage's program reads (vertex or mesh, pixel; compute in the first).
     pub user: [u32; 2],
     pub name: String,
+}
+
+/// What a pipeline's build made: the PC pipeline, and for the UI's fill pipeline the key caps' (`icons`).
+#[derive(Default)]
+struct Made {
+    pc: Option<ID3D12PipelineState>,
+    caps: Option<ID3D12PipelineState>,
+}
+
+type Work = Box<dyn FnOnce() -> Made>;
+
+/// A pipeline's build, done once by whoever asks first.
+pub struct Built {
+    made: OnceLock<Made>,
+    work: Mutex<Option<Work>>,
+    urged: AtomicBool,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the work runs once, on one thread, under the lock.
+unsafe impl Send for Built {}
+// SAFETY: as above.
+unsafe impl Sync for Built {}
+
+impl Built {
+    fn done(made: Made) -> Arc<Self> {
+        Arc::new(Self { made: OnceLock::from(made), work: Mutex::new(None), urged: AtomicBool::new(true) })
+    }
+
+    fn later(work: Work) -> Arc<Self> {
+        let b = Arc::new(Self { made: OnceLock::new(), work: Mutex::new(Some(work)), urged: AtomicBool::new(false) });
+        build_soon(b.clone(), false);
+        b
+    }
+
+    fn made(&self) -> &Made {
+        self.made.get_or_init(|| {
+            let work = self.work.lock().unwrap_or_else(|e| e.into_inner()).take();
+            work.and_then(|w| std::panic::catch_unwind(std::panic::AssertUnwindSafe(w)).ok()).unwrap_or_default()
+        })
+    }
+
+    /// Not built yet: it is moved to the front of the builders' queue (a list leaves its work out meanwhile).
+    pub fn building(self: &Arc<Self>) -> bool {
+        if self.made.get().is_some() {
+            return false;
+        }
+        if !self.urged.swap(true, Ordering::Relaxed) {
+            build_soon(self.clone(), true);
+        }
+        true
+    }
+
+    pub fn pc(&self) -> Option<ID3D12PipelineState> {
+        self.made.get().and_then(|m| m.pc.clone())
+    }
+
+    /// The key caps' pipeline, waiting for the build.
+    pub fn caps(&self) -> Option<ID3D12PipelineState> {
+        self.made().caps.clone()
+    }
+}
+
+struct Builders {
+    queue: Mutex<VecDeque<Arc<Built>>>,
+    more: Condvar,
+}
+
+// SAFETY: as `Built`.
+unsafe impl Send for Builders {}
+// SAFETY: as `Built`.
+unsafe impl Sync for Builders {}
+
+/// Hands a build to the builder threads (a third of the processors, below normal priority): in the order
+/// made, or first when a list wants it.
+fn build_soon(b: Arc<Built>, first: bool) {
+    static POOL: OnceLock<Option<&'static Builders>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let pool: &'static Builders = Box::leak(Box::new(Builders { queue: Mutex::new(VecDeque::new()), more: Condvar::new() }));
+        let count = std::thread::available_parallelism().map_or(4, |n| n.get() / 3).max(2);
+        let started = (0..count)
+            .filter(|k| {
+                std::thread::Builder::new()
+                    .name(format!("larp-pipelines-{k}"))
+                    .spawn(move || {
+                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                        // SAFETY: this thread.
+                        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        loop {
+                            let next = {
+                                let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    match q.pop_front() {
+                                        Some(b) => break b,
+                                        None => q = pool.more.wait(q).unwrap_or_else(|e| e.into_inner()),
+                                    }
+                                }
+                            };
+                            next.made();
+                        }
+                    })
+                    .is_ok()
+            })
+            .count();
+        (started > 0).then_some(pool)
+    });
+    match pool {
+        Some(pool) => {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if first { q.push_front(b) } else { q.push_back(b) }
+            drop(q);
+            pool.more.notify_one();
+        }
+        None => {
+            b.made();
+        }
+    }
 }
 
 fn bytes<'a>(b: &D3D12_SHADER_BYTECODE) -> &'a [u8] {
@@ -225,7 +348,6 @@ extern "system" fn set_option(_this: *mut Object<Pipeline>, _kind: u32, _value: 
 
 /// A graphics pipeline from its parts: always made (a pipeline that cannot be built draws nothing, logged).
 pub fn graphics(g: Graphics, out: *mut *mut c_void) -> i32 {
-    let started = Instant::now();
     let mesh = !g.ms.is_empty();
     let mut shaders: HashMap<u64, Shader> = HashMap::new();
     let mut key = |b: &[u8]| -> u64 {
@@ -299,26 +421,82 @@ pub fn graphics(g: Graphics, out: *mut *mut c_void) -> i32 {
         let inputs: Vec<String> = st.inputs.iter().map(|e| format!("{}{} fmt {} slot {} at {}", e.name, e.index, e.format.0, e.slot, e.offset)).collect();
         log::once(&format!("inspect inputs {name}"), &format!("inspect: {name} inputs: {}", inputs.join(", ")));
     }
-    let pc = (|| -> Result<ID3D12PipelineState, String> {
-        if !g.other.is_empty() {
-            return Err(format!("stages {:?} are not translated", g.other));
-        }
+    if !g.other.is_empty() {
+        log::line(&format!("pipelines: {name}: stages {:?} are not translated (its draws are left out)", g.other));
+        return publish(Pipeline { packet: [0; 8], stage: Stage::Graphics { mesh }, pc: Built::done(Made::default()), topology: g.state.topology, user, name }, out);
+    }
+    let named = name.clone();
+    let containers: Vec<(u64, Vec<u8>)> = [(record.vs, g.vs), (record.ps, g.ps), (record.ms, g.ms)].into_iter().filter(|(k, _)| *k != 0).map(|(k, b)| (k, b.to_vec())).collect();
+    let work: Work = Box::new(move || build(&shaders, &record, &named, &containers));
+    publish(Pipeline { packet: [0; 8], stage: Stage::Graphics { mesh }, pc: Built::later(work), topology: g.state.topology, user, name }, out)
+}
+
+/// The driver's pipeline for a record: its programs from the pack, then the driver's blob, else built now.
+fn build(shaders: &HashMap<u64, Shader>, record: &Record, name: &str, containers: &[(u64, Vec<u8>)]) -> Made {
+    let started = Instant::now();
+    let built = (|| -> Result<Made, String> {
         let s = service().ok_or("no pipeline service")?;
-        let desc = pipelines::load::describe(&s.programs, &|k| shaders.get(&k), &record, s.driver.dynamic_bias)?;
-        let (p, packed) = pipelines::load::pipeline(s.pack, &s.driver, &desc)?;
+        let desc = pipelines::load::describe(&s.programs, &|k| shaders.get(&k), record, s.driver.dynamic_bias)?;
+        let described = started.elapsed().as_secs_f64();
+        let (pc, packed) = pipelines::load::pipeline(s.pack, &s.driver, &desc)?;
+        keep(record, containers);
         if !packed {
-            log::line(&format!("pipelines: {name} was not in the pack: built now in {:.1} s", started.elapsed().as_secs_f64()));
+            let size = |b: &Option<Arc<Vec<u8>>>| b.as_ref().map_or(0, |b| b.len() / 1024);
+            log::line(&format!(
+                "pipelines: {name} was not in the pack: built now in {:.1} s ({described:.1} s its programs; {} KB vs, {} KB ms, {} KB ps)",
+                started.elapsed().as_secs_f64(),
+                size(&desc.vs),
+                size(&desc.ms),
+                size(&desc.ps)
+            ));
         }
-        Ok(p)
+        let caps = name.contains(crate::icons::FILL).then(|| crate::icons::pipeline(&s.driver, &desc)).flatten();
+        Ok(Made { pc: Some(pc), caps })
     })();
-    let pc = match pc {
-        Ok(p) => Some(p),
-        Err(why) => {
-            log::line(&format!("pipelines: {name}: {why} (its draws are left out)"));
-            None
+    built.unwrap_or_else(|why| {
+        log::line(&format!("pipelines: {name}: {why} (its draws are left out)"));
+        Made::default()
+    })
+}
+
+/// A pipeline met at play time that the recorded list lacks joins it (`recorded` beside the game, or `LARP_RECORDED`), so
+/// the next build before play makes it too.
+fn keep(record: &Record, containers: &[(u64, Vec<u8>)]) {
+    static KEEPER: OnceLock<Option<Mutex<pipelines::list::Keeper>>> = OnceLock::new();
+    let keeper = KEEPER.get_or_init(|| {
+        let dir = match std::env::var_os("LARP_RECORDED") {
+            Some(d) => PathBuf::from(d),
+            None => std::env::current_exe().ok()?.parent()?.join("..").join("recorded"),
+        };
+        if !dir.join("pipelines.list").exists() {
+            return None;
         }
-    };
-    publish(Pipeline { packet: [0; 8], stage: Stage::Graphics { mesh }, pc, topology: g.state.topology, user, name }, out)
+        match pipelines::list::Keeper::open(&dir) {
+            Ok(k) => Some(Mutex::new(k)),
+            Err(e) => {
+                log::line(&format!("pipelines: the recorded list in {} is not kept up to date: {e}", dir.display()));
+                None
+            }
+        }
+    });
+    if let Some(k) = keeper {
+        let parts: Vec<(u64, &[u8])> = containers.iter().map(|(k, b)| (*k, &b[..])).collect();
+        match k.lock().unwrap_or_else(|e| e.into_inner()).keep(record, &parts) {
+            Ok(true) => tally_kept(),
+            Ok(false) => {}
+            Err(e) => {
+                log::once("keep failed", &format!("pipelines: a pipeline was not added to the recorded list: {e}"));
+            }
+        }
+    }
+}
+
+fn tally_kept() {
+    static KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        log::line(&format!("pipelines: {n} met at play time added to the recorded list"));
+    }
 }
 
 /// A compute pipeline from a console program (its container, or its code and packet when deserialized).
@@ -349,7 +527,7 @@ fn compute(unit: Option<corpus::Unit>, name: String, out: *mut *mut c_void) -> i
             (None, 0)
         }
     };
-    publish(Pipeline { packet: [0; 8], stage: Stage::Compute, pc, topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED, user: [user, 0], name }, out)
+    publish(Pipeline { packet: [0; 8], stage: Stage::Compute, pc: Built::done(Made { pc, caps: None }), topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED, user: [user, 0], name }, out)
 }
 
 /// `CreateComputePipelineState`.

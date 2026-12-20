@@ -42,6 +42,7 @@ fn execute(q: &Queue, count: u32, lists: *const *mut c_void) {
     if lists.is_null() || count == 0 || count > 4096 {
         return;
     }
+    recent::note(format!("queue type {} runs {count} lists", q.desc.Type.0));
     // SAFETY: the game's array of `count` lists.
     let given = unsafe { std::slice::from_raw_parts(lists, count as usize) };
     let mut pc: Vec<Option<ID3D12CommandList>> = given.iter().filter_map(|&l| list::closed(l)).map(Some).collect();
@@ -54,9 +55,12 @@ fn execute(q: &Queue, count: u32, lists: *const *mut c_void) {
     for (address, func, reference) in waits {
         sync::wait(q, address, func, reference);
     }
+    for &l in given {
+        list::finish_previous(l);
+    }
     let given_ours = pc.len();
     memory::views::flush();
-    if let Some(uploads) = crate::uploads::flush(&q.pc, q.desc.Type) {
+    if let Some(uploads) = crate::uploads::flush(q.desc.Type) {
         pc.insert(0, Some(uploads));
     }
     if given_ours != given.len() {
@@ -65,6 +69,7 @@ fn execute(q: &Queue, count: u32, lists: *const *mut c_void) {
     if !pc.is_empty() {
         // SAFETY: closed PC lists recorded for this queue's type.
         unsafe { q.pc.ExecuteCommandLists(&pc) };
+        crate::uploads::ran(&q.pc, q.desc.Type);
     }
     if let Some((f, v)) = q.mark() {
         for &l in given {
@@ -97,9 +102,23 @@ fn execute(q: &Queue, count: u32, lists: *const *mut c_void) {
 extern "system" fn execute_command_lists(this: *mut Object<Queue>, count: u32, lists: *const *mut c_void) {
     guard("ID3D12CommandQueue::ExecuteCommandLists", (), || {
         if let Some(q) = queue(this) {
+            let started = std::time::Instant::now();
             execute(q, count, lists);
+            let ns = started.elapsed().as_nanos() as u64;
+            EXECUTE_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+            EXECUTE_LONGEST.fetch_max(ns, std::sync::atomic::Ordering::Relaxed);
         }
     })
+}
+
+static EXECUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXECUTE_LONGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Time spent in our submissions since the last call, for the frame rate line.
+pub fn summary() -> String {
+    let all = EXECUTE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) / 1_000_000;
+    let longest = EXECUTE_LONGEST.swap(0, std::sync::atomic::Ordering::Relaxed) / 1_000_000;
+    format!("submissions {all} ms (longest {longest} ms)")
 }
 
 extern "system" fn execute_command_lists_2x(this: *mut Object<Queue>, count: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
@@ -121,6 +140,7 @@ fn signal_fence(this: *mut Object<Queue>, f: *mut c_void, value: u64) -> i32 {
 }
 
 fn wait_fence(this: *mut Object<Queue>, f: *mut c_void, value: u64) -> i32 {
+    recent::note(format!("a queue waits for fence {f:?} to reach {value}"));
     let (Some(q), Some(f)) = (queue(this), fence::of(f)) else { return E_INVALIDARG };
     // SAFETY: a PC fence wait on our queue.
     unsafe { q.pc.Wait(&f.pc, value) }.map_or_else(|e| e.code().0, |_| 0)
@@ -262,8 +282,19 @@ fn copy_mappings(q: &Queue, destination: u64, ranges: &[MappingRange], pool: &Po
         }
         at += tiles * tile;
     }
+    recent::note(format!("queue type {} maps {} tiles and clears {} from {destination:#x}", q.desc.Type.0, addresses.len(), nulls.len()));
     let mapped = addresses.is_empty() || pages::scatter_on(Some(&q.pc), &addresses, &numbers);
     let cleared = nulls.iter().all(|&a| pages::unmap_on(Some(&q.pc), a, 1));
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &a in &addresses {
+        match runs.last_mut() {
+            Some((s, n)) if *s + *n == a => *n += tile,
+            _ => runs.push((a, tile)),
+        }
+    }
+    for (a, n) in runs {
+        crate::uploads::filled(a, n);
+    }
     if !mapped || !cleared {
         log::once("queue mapping refused", &format!("graphics: a queue page mapping at {destination:#x} was refused"));
     }
@@ -462,11 +493,35 @@ mod sync {
         match found {
             // SAFETY: a queue-side wait on our fence.
             Some((Shared(f), at)) => {
+                super::recent::note(format!("queue type {} waits for memory at {address:#x} (fence {:?} to reach {at})", q.desc.Type.0, windows::core::Interface::as_raw(&f)));
                 let _ = unsafe { q.pc.Wait(&f, at) };
             }
             None => {
                 log::once(&format!("wait unmatched {address:#x}"), &format!("graphics: a wait on memory at {address:#x} for a value no submission has written yet (let through)"));
             }
+        }
+    }
+}
+
+/// The queues' last operations, logged once the device is lost (what DRED's lists do not show: mappings, waits).
+mod recent {
+    use base::sync::Lock;
+
+    static LAST: Lock<Vec<(f64, String)>> = Lock::new(Vec::new());
+
+    pub fn note(what: String) {
+        static REPORT: std::sync::Once = std::sync::Once::new();
+        REPORT.call_once(|| base::gpu::on_removal(report));
+        let mut l = LAST.lock();
+        l.push((base::log::since_start().as_secs_f64(), what));
+        if l.len() > 200 {
+            l.remove(0);
+        }
+    }
+
+    fn report() {
+        for (t, what) in LAST.lock().iter().filter(|(_, w)| !w.contains(" maps ")).collect::<Vec<_>>().iter().rev().take(60).rev() {
+            base::log::line(&format!("graphics: at {t:.3} {what}"));
         }
     }
 }

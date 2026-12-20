@@ -342,7 +342,15 @@ fn count_frame() {
     *n += 1;
     let took = start.elapsed();
     if took >= Duration::from_secs(5) {
-        log::line(&format!("present: {} frames in {:.1} s ({:.1} fps)", n, took.as_secs_f64(), *n as f64 / took.as_secs_f64()));
+        let fps = *n as f64 / took.as_secs_f64();
+        log::line(&format!("present: {} frames in {:.1} s ({:.1} fps){}", n, took.as_secs_f64(), fps, video_memory()));
+        // A crawl: where every thread is gets logged (`larp::hang`), once a while.
+        static DUMPED: base::sync::Lock<Option<Instant>> = base::sync::Lock::new(None);
+        let mut dumped = DUMPED.lock();
+        if fps < 3.0 && dumped.is_none_or(|at| at.elapsed() >= Duration::from_secs(20)) {
+            *dumped = Some(Instant::now());
+            let _ = std::fs::write(log::beside("larp-threads.request"), b"");
+        }
         *s = Some((Instant::now(), 0));
     }
 }
@@ -524,4 +532,19 @@ mod shot {
             }
         }
     }
+}
+
+/// The adapter's local memory in use against its budget, and the textures' share, for the frame rate line.
+fn video_memory() -> String {
+    let Some((usage, budget)) = base::gpu::video_memory() else { return String::new() };
+    let (each, covered, count) = crate::resources::texture_memory();
+    format!(
+        ", video memory {} of {} MiB, textures {} MiB ({} MiB of console memory, {count} places){}; {}",
+        usage >> 20,
+        budget >> 20,
+        each >> 20,
+        covered >> 20,
+        crate::resources::sharing(),
+        memory::pages::summary()
+    ) + &format!("; {}; {}", crate::queue::summary(), crate::uploads::summary())
 }

@@ -13,5 +13,6 @@ for p in sorted(glob.glob('E:/LarpEngine/GTA6.Xbox.v1.0.2.1/larp-shot-*.bmp')):
     im = Image.open(p); s = ImageStat.Stat(im.convert('RGBA')); n = os.path.basename(p)[:-4]
     print(n, [round(x, 1) for x in s.mean])
     (im.convert('RGB').resize((960, 540)) if im.width * 9 == im.height * 16 else im.convert('RGB')).save(f'E:/LarpEngine/out/scratch/shots/{n}.png')
+    if im.width == 3840: im.convert('RGB').crop((3100, 1990, 3840, 2130)).save(f'E:/LarpEngine/out/scratch/shots/{n}-row.png')
     os.remove(p)
 PY

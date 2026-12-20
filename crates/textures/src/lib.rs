@@ -5,6 +5,7 @@
 pub mod dds;
 pub mod image;
 pub mod layout;
+pub mod packed;
 pub mod swizzle_tables;
 pub mod tiling;
 pub mod xg;

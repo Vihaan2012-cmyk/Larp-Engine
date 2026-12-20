@@ -1,0 +1,20 @@
+[package]
+name = "texpack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "larp-textures"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bcpack = { path = "../bcpack" }
+flate2.workspace = true
+indicatif = "0.17"
+pipelines = { path = "../pipelines" }
+rayon.workspace = true
+textures = { path = "../textures" }
+vicerpf-core = { path = "../../third_party/vicerpf-core" }
+windows.workspace = true

@@ -21,6 +21,9 @@ pub enum Kind {
     Video,
     /// System memory the GPU reads over PCIe.
     System,
+    /// System memory the CPU caches (its reads are fast) and the GPU reads over PCIe: for bytes mostly the CPU
+    /// reads, such as textures' console bytes the runtime makes PC textures from.
+    Readable,
     /// Plain (CPU cached) memory at the start of a window of its own, opened as a heap the GPU reads coherently
     /// over PCIe: for memory the game asks to be CPU cached, which it reads and writes as ordinary memory
     /// (reads of the other kinds are uncached, hundreds of times slower).
@@ -46,6 +49,12 @@ fn properties(kind: Kind) -> D3D12_HEAP_PROPERTIES {
         Kind::System => D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+        Kind::Readable => D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
             MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
             ..Default::default()
         },
@@ -163,6 +172,7 @@ fn commit_as(size: u64, why: &str, kinds: &[Kind]) -> Option<u64> {
                     match kind {
                         Kind::Video => "video",
                         Kind::System => "system",
+                        Kind::Readable => "CPU cached system",
                         Kind::Cached => "cached system",
                     },
                     if seen { "" } else { ", NOT seen by the GPU (no window)" }

@@ -58,12 +58,37 @@ fn make() -> windows::core::Result<Gpu> {
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device)?;
         let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
         let device = device.ok_or_else(|| windows::core::Error::from_hresult(DXGI_ERROR_NOT_FOUND))?;
+        if std::env::var_os("LARP_D3D_DEBUG").is_some()
+            && let Ok(q) = device.cast::<ID3D12InfoQueue1>()
+        {
+            let mut cookie = 0u32;
+            let _ = q.RegisterMessageCallback(Some(debug_message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie);
+        }
         Ok(Gpu { device: device.cast()?, adapter, name })
     }
 }
 
+/// `LARP_D3D_DEBUG`: the debug layer's errors and corruption reports, into larp.log (each message once).
+unsafe extern "system" fn debug_message(_category: D3D12_MESSAGE_CATEGORY, severity: D3D12_MESSAGE_SEVERITY, id: D3D12_MESSAGE_ID, text: windows::core::PCSTR, _context: *mut std::ffi::c_void) {
+    if severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0 {
+        return;
+    }
+    // SAFETY: the layer's message text, alive for the call.
+    let text = unsafe { text.to_string() }.unwrap_or_default();
+    crate::log::once(&format!("d3d12 message {}", id.0), &format!("d3d12: {text}"));
+}
+
 /// The device (made on the first call), or None on a PC without a D3D12 card (every caller has a way on
 /// without one, if only to fail the game's request cleanly).
+/// The adapter's local (video) memory: (bytes this process uses, the budget the OS gives it).
+pub fn video_memory() -> Option<(u64, u64)> {
+    let a: IDXGIAdapter3 = gpu()?.adapter.cast().ok()?;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: the adapter's own report.
+    unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+    Some((info.CurrentUsage, info.Budget))
+}
+
 pub fn gpu() -> Option<&'static Gpu> {
     static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
     GPU.get_or_init(|| match make() {

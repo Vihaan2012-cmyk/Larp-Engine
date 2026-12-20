@@ -279,6 +279,11 @@ impl Computer {
 unsafe fn copy_sub(c: &Computer, base: *mut u8, sub: u32, linear: *mut u8, row_pitch: u32, slice_pitch: u32, into: bool) -> i32 {
     let Some((mip, slice, we, he, de)) = c.subresource(sub) else { return E_INVALIDARG };
     let e = c.bytes as usize;
+    if let Shape::Tiled { layout, pattern, .. } = &c.shape {
+        // SAFETY: as the caller promises.
+        unsafe { copy_tiled(c, layout, pattern, base, mip, slice, (we, he, de), linear, row_pitch, slice_pitch, into) };
+        return S_OK;
+    }
     for z in 0..de {
         let zs = if c.desc.dimension == DIM_TEXTURE3D { z } else { slice };
         for y in 0..he {
@@ -311,6 +316,44 @@ unsafe fn copy_sub(c: &Computer, base: *mut u8, sub: u32, linear: *mut u8, row_p
         }
     }
     S_OK
+}
+
+/// `copy_sub` for a tiled layout. An element's place in its block is the XOR of what its x, its y and its
+/// slice give alone (each bit of the pattern is a parity of coordinate bits), so the x parts are worked
+/// out once a subresource and the rest once a row.
+///
+/// # Safety
+/// As `copy_sub`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_tiled(c: &Computer, layout: &TiledLayout, pattern: &[u64; 20], base: *mut u8, mip: u32, slice: u32, (we, he, de): (u32, u32, u32), linear: *mut u8, row_pitch: u32, slice_pitch: u32, into: bool) {
+    let e = c.bytes as usize;
+    let l = &layout.levels[mip as usize];
+    let (ox, oy) = l.tail.unwrap_or((0, 0));
+    let blocks_a_row = u64::from(l.pitch / layout.block_w);
+    let blog = layout.block_log2;
+    let columns: Vec<u64> = (0..we).map(|x| (u64::from(x / layout.block_w) << blog) + tiling::block_offset(pattern, blog, x + ox, 0, 0)).collect();
+    let in_block = (1u64 << blog) - 1;
+    for z in 0..de {
+        let zs = if c.desc.dimension == DIM_TEXTURE3D { z } else { slice };
+        let level = layout.slice_size * u64::from(zs) + l.offset;
+        for y in 0..he {
+            let row = linear.wrapping_add(z as usize * slice_pitch as usize + y as usize * row_pitch as usize);
+            let start = level + ((u64::from(y / layout.block_h) * blocks_a_row) << blog);
+            let ys = tiling::block_offset(pattern, blog, 0, y + oy, zs);
+            for (x, &col) in columns.iter().enumerate() {
+                let at = base.wrapping_add((start + (col & !in_block) + ((col & in_block) ^ ys)) as usize);
+                let other = row.wrapping_add(x * e);
+                // SAFETY: the caller's buffers hold the element.
+                unsafe {
+                    if into {
+                        std::ptr::copy_nonoverlapping(other, at, e);
+                    } else {
+                        std::ptr::copy_nonoverlapping(at, other, e);
+                    }
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn add_ref(this: *mut Computer) -> u32 {
@@ -628,6 +671,11 @@ impl Layout {
 
     pub fn levels(&self) -> u32 {
         self.0.levels
+    }
+
+    /// Subresource `sub`'s size in elements (blocks of a block-compressed format): width, height, depth.
+    pub fn extent(&self, sub: u32) -> Option<(u32, u32, u32)> {
+        self.0.subresource(sub).map(|(_, _, we, he, de)| (we, he, de))
     }
 
     /// Subresources: levels times slices (a 3D texture has one slice).

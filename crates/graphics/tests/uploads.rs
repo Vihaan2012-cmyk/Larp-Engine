@@ -42,8 +42,9 @@ fn written_texels_reach_the_texture() {
     let d = &base::gpu::gpu().unwrap().device;
     unsafe {
         let upload_queue: ID3D12CommandQueue = d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
-        let uploads = graphics::uploads::flush(&upload_queue, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("the texture pending");
+        let uploads = graphics::uploads::flush(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("the texture pending");
         upload_queue.ExecuteCommandLists(&[Some(uploads)]);
+        graphics::uploads::ran(&upload_queue, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let f: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         upload_queue.Signal(&f, 1).unwrap();
         let e = CreateEventW(None, false, false, None).unwrap();

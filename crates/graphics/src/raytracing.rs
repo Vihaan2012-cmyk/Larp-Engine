@@ -35,6 +35,9 @@ pub fn empty(bottom_level: bool) -> [u8; HEADER_BYTES] {
 }
 
 fn write(address: u64, bytes: &[u8]) -> bool {
+    if memory::pages::window(address).is_some() {
+        return memory::pages::store_at(address, Some(bytes), 0, bytes.len());
+    }
     let Some(p) = memory::resolve(address).filter(|_| memory::resolve(address + bytes.len() as u64 - 1).is_some()) else { return false };
     // SAFETY: CPU memory behind mapped console addresses, `bytes.len()` of them.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len()) };

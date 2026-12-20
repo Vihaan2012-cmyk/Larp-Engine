@@ -232,8 +232,8 @@ pub fn keys(max: usize) -> Vec<Key> {
 }
 
 /// Test runs (`LARP_KEYS=0x28@64,0x0D@66`): each virtual key held for a fifth of a second at that many seconds
-/// after start, focused or not.
-fn scripted() -> Vec<Key> {
+/// after start, focused or not (to the keyboard and, through its bindings, the pad).
+pub(crate) fn scripted() -> Vec<Key> {
     static PRESSES: std::sync::OnceLock<Vec<(u8, f64)>> = std::sync::OnceLock::new();
     let presses = PRESSES.get_or_init(|| {
         std::env::var("LARP_KEYS")

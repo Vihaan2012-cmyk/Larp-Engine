@@ -165,6 +165,25 @@ pub fn map_on(queue: Option<&ID3D12CommandQueue>, va: u64, size: u64, source: So
     if queue.is_some() {
         return true;
     }
+    drop(s);
+    settle(&format!("mapping {size:#x} bytes at {va:#x}"))
+}
+
+/// Maps single tiles, `(address, heap, tile)` each, on our queue, then waits once for all of them.
+pub fn map_tiles(tiles: &[(u64, &ID3D12Heap, u32)]) -> bool {
+    let Some(s) = state() else { return false };
+    let queue = s.lock().queue.clone();
+    let mut all = true;
+    for &(va, heap, tile) in tiles {
+        all &= map_on(Some(&queue), va, TILE, Some((heap, tile)));
+    }
+    settle(&format!("mapping {} single tiles", tiles.len())) && all
+}
+
+/// Waits (a while at most) for our queue to pass the mappings given it so far.
+fn settle(what: &str) -> bool {
+    let Some(s) = state() else { return false };
+    let mut s = s.lock();
     s.value += 1;
     let (value, queue, fence) = (s.value, s.queue.clone(), s.fence.clone());
     drop(s);
@@ -176,7 +195,7 @@ pub fn map_on(queue: Option<&ID3D12CommandQueue>, va: u64, size: u64, source: So
         if fence.GetCompletedValue() < value {
             let Ok(event) = CreateEventW(None, false, false, None) else { return false };
             if fence.SetEventOnCompletion(value, event).is_ok() && WaitForSingleObject(event, MAP_WAIT_MS) != WAIT_OBJECT_0 {
-                log::line(&format!("memory: mapping {size:#x} bytes at {va:#x} took over {} s; going on", MAP_WAIT_MS / 1000));
+                log::line(&format!("memory: {what} took over {} s; going on", MAP_WAIT_MS / 1000));
             }
             let _ = CloseHandle(event);
         }

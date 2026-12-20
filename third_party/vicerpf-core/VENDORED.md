@@ -1,0 +1,1 @@
+vicerpf-core from https://github.com/0x000NULL/vicerpf (core/, commit edfbad2726c4e886900c273679474232aa65c24c), MIT (LICENSE). Used by crates/texpack to read the game's RPF9 archives; its keys come from the user's own executable at run time.

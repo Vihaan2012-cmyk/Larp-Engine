@@ -1,5 +1,5 @@
 //! What the game's code does that a PC process cannot take as is: its soft asserts (`int3`) are stepped over
-//! as on a console with no debugger, `clzero`, `monitorx` and `mwaitx` (AMD only) are done by hand, and faults are logged with the game
+//! as on a console with no debugger, so is its hang watchdog's deliberate crash, `clzero`, `monitorx` and `mwaitx` (AMD only) are done by hand, and faults are logged with the game
 //! address (`game+<rva>`, the `fn_<rva>` names of the decompile) before Windows ends the process.
 
 use std::ffi::c_void;
@@ -99,6 +99,14 @@ fn handle(p: *mut Pointers) -> i32 {
                 *rip += 3;
                 CONTINUE_EXECUTION
             }
+            ACCESS_VIOLATION if is_hang_crash(*rip) => {
+                let n = HANGS.fetch_add(1, Ordering::Relaxed);
+                if n % 30 == 0 {
+                    log::line(&format!("the game's hang watchdog at {} found a thread late ({} times; stepped over)", place::name(*rip), n + 1));
+                }
+                *rip += HANG_CRASH.len() + 4;
+                CONTINUE_EXECUTION
+            }
             ACCESS_VIOLATION | ILLEGAL_INSTRUCTION | PRIVILEGED_INSTRUCTION | STACK_OVERFLOW => {
                 let detail = if r.code == ACCESS_VIOLATION { format!(" ({} {:#x})", if r.information[0] == 1 { "writing" } else { "reading" }, r.information[1]) } else { String::new() };
                 let callers = game_callers(*(context.add(RSP) as *const usize));
@@ -115,6 +123,20 @@ fn handle(p: *mut Pointers) -> i32 {
 /// Words on the stack that point into the game's code: the likely return addresses, innermost first.
 pub(crate) fn game_callers(rsp: usize) -> String {
     place::callers(rsp, 8)
+}
+
+static HANGS: AtomicU32 = AtomicU32::new(0);
+
+/// The game's watchdog ends the game when a thread misses its check-ins for a while, by `mov dword [0], code`
+/// (the code below). On PC a frame can be that late while the driver builds pipelines or pages memory; the
+/// write is stepped over and the game goes on.
+const HANG_CRASH: [u8; 7] = [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00];
+const HANG_CODE: u32 = 0x4D8B_D421;
+
+fn is_hang_crash(at: usize) -> bool {
+    // SAFETY: the faulting instruction's bytes are readable code.
+    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, HANG_CRASH.len() + 4) };
+    bytes[..HANG_CRASH.len()] == HANG_CRASH && u32::from_le_bytes(bytes[HANG_CRASH.len()..].try_into().unwrap_or_default()) == HANG_CODE
 }
 
 /// `monitorx` (`0F 01 FA`: Some(false)) or `mwaitx` (`0F 01 FB`: Some(true)), AMD only.

@@ -128,11 +128,13 @@ fn write(r: &Request, data: &[u8]) -> bool {
         while done < n {
             // SAFETY: the game's page number array, long enough for the request.
             let number = unsafe { *((r.destination + 8 * (at / PAGE)) as *const u64) };
-            let Some(page) = memory::pages::pointer(number) else { return false };
             let k = ((PAGE - at % PAGE) as usize).min(n - done);
-            // SAFETY: inside the page.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (page + at % PAGE) as *mut u8, k) };
-            memory::pages::wrote_page(number);
+            if !memory::pages::write(number, at % PAGE, &data[done..done + k]) {
+                return false;
+            }
+            for place in memory::pages::places(number) {
+                graphics::uploads::filled(place + at % PAGE, k as u64);
+            }
             done += k;
             at += k as u64;
         }
@@ -142,17 +144,7 @@ fn write(r: &Request, data: &[u8]) -> bool {
         return false;
     }
     if memory::pages::window(r.destination).is_some() {
-        let mut done = 0usize;
-        while done < n {
-            let at = r.destination + done as u64;
-            let Some(p) = memory::resolve(at) else { return false };
-            let k = ((PAGE - at % PAGE) as usize).min(n - done);
-            // SAFETY: the page mapped at `at`.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), p as *mut u8, k) };
-            done += k;
-        }
-        memory::pages::wrote(r.destination, n as u64);
-        return true;
+        return memory::pages::store_at(r.destination, Some(&data[..n]), 0, n);
     }
     // SAFETY: the game's destination memory of `destination_size` bytes (its own, or a region of ours).
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), r.destination as *mut u8, n) };

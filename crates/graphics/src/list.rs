@@ -56,7 +56,7 @@ pub struct Recorder {
     graphics: Bindings,
     compute: Bindings,
     heaps: [Option<Arc<Info>>; 2],
-    pipeline: Option<(Stage, Option<ID3D12PipelineState>, [u32; 2])>,
+    pipeline: Option<(Stage, Arc<pipelines::Built>, [u32; 2])>,
     bound_pipeline: usize,
     /// The game's pipeline object set last (for its name in markers).
     pipeline_object: usize,
@@ -176,6 +176,25 @@ pub fn sync(p: *mut c_void) -> (Vec<(u64, u64)>, Vec<(u64, D3D12_COMPARISON_FUNC
 }
 
 /// A closed list of ours was submitted: the GPU is done with it once `fence` reaches `value`.
+/// Waits (up to two seconds) until the GPU has finished a closed list's previous submission: the console runs a
+/// list again while it still runs, a PC queue must not (the debug layer refuses it; without it the GPU hangs).
+pub fn finish_previous(p: *mut c_void) {
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let Some((fence, value)) = object::cast::<List>(p, &KIND).and_then(|l| l.rec.last.clone()) else { return };
+    // SAFETY: plain fence queries and a wait on an event of ours, closed after.
+    unsafe {
+        if fence.GetCompletedValue() >= value {
+            return;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else { return };
+        if fence.SetEventOnCompletion(value, event).is_ok() {
+            WaitForSingleObject(event, 2000);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+    }
+    log::once("list rerun", "graphics: a list was run again while its last run was on the GPU (waited for it)");
+}
+
 pub fn submitted(p: *mut c_void, fence: &ID3D12Fence, value: u64) {
     if let Some(l) = object::cast::<List>(p, &KIND) {
         l.rec.last = Some((fence.clone(), value));
@@ -417,12 +436,12 @@ impl Recorder {
         log::line(&format!("inspect: {name} draws {count} from {first}: vb {:#x} stride {} positions {}", vb.BufferLocation, vb.StrideInBytes, verts.join(" ")));
     }
 
-    /// `LARP_ICONS=survey`: the shapes of a UI fill draw (`icons`), its vertices as the CPU sees them.
-    fn survey_icons(&self, count: u32, first: u32, base: i32, indexed: bool) {
-        if !self.pipeline_name().contains(crate::icons::FILL) {
-            return;
+    /// A UI fill draw's vertices (`icons`), as the CPU sees them; None past 64K of them.
+    fn fill_vertices(&self, count: u32, first: u32, base: i32, indexed: bool) -> Option<Vec<crate::icons::Vertex>> {
+        let vb = self.vertex_view?;
+        if count > 1 << 16 || vb.StrideInBytes != 16 {
+            return None;
         }
-        let Some(vb) = self.vertex_view else { return };
         let index = |k: u64| -> Option<u64> {
             if !indexed {
                 return Some(first as u64 + k);
@@ -434,13 +453,17 @@ impl Recorder {
             let i = unsafe { if wide { *(at as *const u32) as i64 } else { *(at as *const u16) as i64 } };
             Some((i + base as i64) as u64)
         };
-        let mut triangles = Vec::with_capacity(count as usize);
-        for k in 0..count.min(1 << 16) as u64 {
-            let Some(i) = index(k) else { return };
-            let Some(at) = memory::resolve(vb.BufferLocation + i * vb.StrideInBytes as u64) else { return };
-            // SAFETY: the game's vertex memory as the CPU sees it (mapped, as `resolve` found).
-            triangles.push(crate::icons::Vertex::read(unsafe { std::slice::from_raw_parts(at as *const u8, 16) }));
-        }
+        (0..count as u64)
+            .map(|k| {
+                let at = memory::resolve(vb.BufferLocation + index(k)? * 16)?;
+                // SAFETY: the game's vertex memory as the CPU sees it (mapped, as `resolve` found).
+                Some(crate::icons::Vertex::read(unsafe { std::slice::from_raw_parts(at as *const u8, 16) }))
+            })
+            .collect()
+    }
+
+    /// A UI fill draw's shape entries (`icons`): four float4s a shape in the buffer its first root parameter names.
+    fn fill_entries(&self) -> impl Fn(u32) -> Option<crate::icons::Entries> + use<> {
         let buffer = match self.graphics.values.get(&0) {
             Some(bindings::Value::View(a)) => Some(*a),
             Some(bindings::Value::Table(a)) => memory::resolve(*a).map(|p| {
@@ -450,12 +473,67 @@ impl Recorder {
             }),
             _ => None,
         };
-        crate::icons::survey(&triangles, |shape| {
-            let at = memory::resolve(buffer? + (shape as u64 + 2) * 16)?;
-            // SAFETY: the shape's two position rows as the CPU sees them.
-            let f = unsafe { std::slice::from_raw_parts(at as *const f32, 8) };
-            Some([[f[0], f[1], f[2], f[3]], [f[4], f[5], f[6], f[7]]])
-        });
+        move |shape: u32| {
+            let at = memory::resolve(buffer? + shape as u64 * 64)?;
+            // SAFETY: the shape's four entries as the CPU sees them.
+            let f = unsafe { std::slice::from_raw_parts(at as *const f32, 16) };
+            Some(std::array::from_fn(|r| [f[4 * r], f[4 * r + 1], f[4 * r + 2], f[4 * r + 3]]))
+        }
+    }
+
+    /// A UI fill draw with button icons while the keyboard is in use: the draw without the icons' triangles, then
+    /// a key cap in each one's place (`icons`). False when the draw is to be made as it is.
+    fn draw_caps(&mut self, count: u32, instances: u32, first: u32, base: i32, indexed: bool, first_instance: u32) -> bool {
+        if crate::icons::probe_on() {
+            if self.pipeline_name().contains(crate::icons::FILL)
+                && let Some(v) = self.fill_vertices(count, first, base, indexed)
+            {
+                crate::icons::probe(&v, self.fill_entries());
+            }
+            return false;
+        }
+        if !crate::icons::active() || instances != 1 || self.topology != D3D_PRIMITIVE_TOPOLOGY(4) {
+            return false;
+        }
+        let Some(caps) = pipelines::of(self.pipeline_object as *mut c_void).and_then(|p| p.pc.caps()) else { return false };
+        let Some(v) = self.fill_vertices(count, first, base, indexed) else { return false };
+        let Some(plan) = crate::icons::plan(&v, self.fill_entries()) else { return false };
+        let Some(art) = crate::icons::art::get() else { return false };
+        let words: Vec<u64> = plan
+            .caps
+            .iter()
+            .map(|c| {
+                let at = self.memory.take(size_of::<crate::icons::Words>() as u64, 256);
+                if at == 0 {
+                    return 0;
+                }
+                // SAFETY: allocator memory of ours, the size of the words.
+                unsafe { (at as *mut crate::icons::Words).write(crate::icons::Words::of(c, art)) };
+                memory::windows::pc_address(at)
+            })
+            .collect();
+        if words.contains(&0) {
+            return false;
+        }
+        // SAFETY: draws on our open list: the game's, in parts, then ours with its own pipeline and words (the
+        // next draw sets the game's pipeline and words again).
+        unsafe {
+            for &(s, n) in &plan.keep {
+                if indexed {
+                    self.pc.DrawIndexedInstanced(n, 1, first + s, base, first_instance);
+                } else {
+                    self.pc.DrawInstanced(n, 1, first + s, first_instance);
+                }
+            }
+            self.pc.SetPipelineState(&caps);
+            self.bound_pipeline = caps.as_raw() as usize;
+            for &w in &words {
+                self.pc.SetGraphicsRootConstantBufferView(0, w);
+                self.pc.SetGraphicsRootConstantBufferView(2, w);
+                self.pc.DrawInstanced(6, 1, 0, 0);
+            }
+        }
+        true
     }
 
     fn pipeline_name(&self) -> String {
@@ -471,7 +549,15 @@ impl Recorder {
     }
 
     fn draw_state(&mut self) -> bool {
-        let (mesh, pso, reads) = match self.pipeline.clone() {
+        if self.pipeline.as_ref().is_some_and(|(_, built, _)| built.building()) {
+            static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = WAITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                log::line(&format!("graphics: {n} draws left out while their pipelines build"));
+            }
+            return false;
+        }
+        let (mesh, pso, reads) = match self.pipeline.clone().map(|(stage, built, reads)| (stage, built.pc(), reads)) {
             Some((Stage::Graphics { mesh }, Some(pso), reads)) => (mesh, pso, reads),
             Some((Stage::Graphics { .. }, None, _)) => {
                 self.left_out("pipeline not built");
@@ -702,7 +788,7 @@ impl Recorder {
     }
 
     fn dispatch_state(&mut self, x: u32, y: u32) -> bool {
-        let (pso, reads) = match self.pipeline.clone() {
+        let (pso, reads) = match self.pipeline.clone().map(|(stage, built, reads)| (stage, built.pc(), reads)) {
             Some((Stage::Compute, Some(pso), reads)) => (pso, reads),
             Some((Stage::Compute, None, _)) => {
                 self.left_out("compute pipeline not built");
@@ -803,13 +889,12 @@ extern "system" fn draw_instanced(this: *mut Object<List>, vertices: u32, instan
             if crate::inspect::on() {
                 r.show_vertices(vertices, first_vertex);
             }
-            if crate::icons::survey_on() {
-                r.survey_icons(vertices, first_vertex, 0, false);
-            }
             let id = r.begin("draw vertices x instances", [vertices, instances, 1]);
             let q = crate::inspect::on().then(|| crate::inspect::stats::begin(&r.pc, &r.pipeline_name())).flatten();
-            // SAFETY: a draw on our open list.
-            unsafe { r.pc.DrawInstanced(vertices, instances, first_vertex, first_instance) };
+            if !r.draw_caps(vertices, instances, first_vertex, 0, false, first_instance) {
+                // SAFETY: a draw on our open list.
+                unsafe { r.pc.DrawInstanced(vertices, instances, first_vertex, first_instance) };
+            }
             crate::inspect::stats::end(&r.pc, q);
             r.finish(id);
         }
@@ -822,13 +907,12 @@ extern "system" fn draw_indexed_instanced(this: *mut Object<List>, indices: u32,
             if crate::inspect::on() {
                 r.show_indexed(indices, first_index, base_vertex);
             }
-            if crate::icons::survey_on() {
-                r.survey_icons(indices, first_index, base_vertex, true);
-            }
             let id = r.begin("draw indices x instances", [indices, instances, 1]);
             let q = crate::inspect::on().then(|| crate::inspect::stats::begin(&r.pc, &r.pipeline_name())).flatten();
-            // SAFETY: a draw on our open list.
-            unsafe { r.pc.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance) };
+            if !r.draw_caps(indices, instances, first_index, base_vertex, true, first_instance) {
+                // SAFETY: a draw on our open list.
+                unsafe { r.pc.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance) };
+            }
             crate::inspect::stats::end(&r.pc, q);
             r.finish(id);
         }

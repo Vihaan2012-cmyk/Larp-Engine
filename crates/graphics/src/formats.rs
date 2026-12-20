@@ -128,3 +128,8 @@ mod tests {
         assert!(stencil(view(DXGI_FORMAT(120), wide)));
     }
 }
+
+/// Whether a format is block-compressed (BC1 to BC7).
+pub fn compressed(format: DXGI_FORMAT) -> bool {
+    matches!(format.0, 70..=84 | 94..=99)
+}

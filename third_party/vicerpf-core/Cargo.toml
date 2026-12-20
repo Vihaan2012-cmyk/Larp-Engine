@@ -1,0 +1,25 @@
+[package]
+name = "vicerpf-core"
+version = "0.8.2"
+edition = "2021"
+description = "Read, name, verify and rebuild GTA VI RPF9 archives (keys come from the user's own executable)"
+license = "MIT"
+repository = "https://github.com/0x000NULL/vicerpf"
+readme = "README.md"
+keywords = ["gta6", "rpf", "rage", "archive", "modding"]
+categories = ["parser-implementations", "game-development"]
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+num-bigint = "0.5.1"
+sha2 = "0.10.9"
+rayon = "1.12.0"
+serde_json = "1"
+# in-place writes: a changed chunk compressed tighter, when zlib's best does not fit its stored length
+zopfli = { version = "0.8", default-features = false, features = ["std", "zlib"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+
+[dev-dependencies]
+aes = "0.8"

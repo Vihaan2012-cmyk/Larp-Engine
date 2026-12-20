@@ -44,8 +44,6 @@ struct Section {
 
 #[derive(Default)]
 struct Views {
-    /// Video memory of each chunk (its CPU mapping).
-    vram: Vec<u64>,
     sections: HashMap<u32, Section>,
     /// Page windows the CPU may touch: start, size.
     windows: BTreeMap<u64, u64>,
@@ -102,8 +100,9 @@ impl Views {
         Some(unsafe { s.ram.add((page % CHUNK) as usize * TILE as usize) })
     }
 
+    /// The page's bytes the GPU reads (video memory, or a store it moved to: `pages`).
     fn vram(&self, page: u32) -> Option<*mut u8> {
-        self.vram.get((page / CHUNK) as usize).map(|&a| (a + (page % CHUNK) as u64 * TILE) as *mut u8)
+        crate::pages::cpu(page)
     }
 
     fn set(&mut self, page: u32, s: State) {
@@ -198,9 +197,13 @@ impl Views {
     }
 }
 
-/// A new chunk's video memory (its CPU mapping), in chunk order.
-pub fn chunk(vram: u64) {
-    with(|v| v.vram.push(vram));
+/// Page `page` moves (`pages`): what the game wrote to its RAM copy is sent to the tile it leaves, then `f`
+/// copies the tile and switches the page's pointer, the RAM copies held meanwhile.
+pub fn moving(page: u32, f: impl FnOnce()) {
+    with(|v| {
+        v.upload(page);
+        f();
+    });
 }
 
 /// Records a page window the CPU may touch: its address space is a placeholder of ours.

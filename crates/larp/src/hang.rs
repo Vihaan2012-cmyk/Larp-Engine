@@ -72,6 +72,12 @@ pub fn install() {
                 log::line("threads on request:");
                 every_thread();
             }
+            if let Ok(asked) = std::fs::read_to_string(log::beside("larp-peek.request")) {
+                let _ = std::fs::remove_file(log::beside("larp-peek.request"));
+                for line in asked.lines().filter(|l| !l.trim().is_empty()) {
+                    log::line(&format!("peek {}: {}", line.trim(), peek(line)));
+                }
+            }
             if log::quiet_ms() >= silence {
                 if let Some((rip, rsp)) = where_is(main.0) {
                     log::line(&format!("quiet {} s: main thread at {}, called from {}", log::quiet_ms() / 1000, place::name(rip), crate::crash::game_callers(rsp)));
@@ -230,6 +236,47 @@ fn unwind(mut c: Box<Context>) -> Vec<usize> {
         }
     }
     out
+}
+
+/// `larp-peek.request`, one look a line: a start (`g+<hex>` in the game, or `<hex>`), then `*` (follow the
+/// pointer there), `+<hex>` or `-<hex>`, and `#<count>` (bytes shown, default 64, at most 4096).
+fn peek(line: &str) -> String {
+    let mut at = 0usize;
+    let mut count = 64usize;
+    let read = |at: usize, out: &mut [u8]| {
+        let mut n = 0usize;
+        // SAFETY: a checked read of this process's memory.
+        unsafe { ReadProcessMemory(-1, at, out.as_mut_ptr(), out.len(), &mut n) != 0 }
+    };
+    for word in line.split_whitespace() {
+        let hex = |w: &str| usize::from_str_radix(w.trim_start_matches("0x"), 16).ok();
+        if let Some(rest) = word.strip_prefix("g+") {
+            at = place::game() + hex(rest).unwrap_or(0);
+        } else if word == "*" {
+            let mut b = [0u8; 8];
+            if !read(at, &mut b) {
+                return format!("{at:#x} unreadable");
+            }
+            at = usize::from_le_bytes(b);
+        } else if let Some(rest) = word.strip_prefix('+') {
+            at = at.wrapping_add(hex(rest).unwrap_or(0));
+        } else if let Some(rest) = word.strip_prefix('-') {
+            at = at.wrapping_sub(hex(rest).unwrap_or(0));
+        } else if let Some(rest) = word.strip_prefix('#') {
+            count = rest.parse().unwrap_or(64).min(4096);
+        } else if let Some(v) = hex(word) {
+            at = v;
+        }
+    }
+    let mut bytes = vec![0u8; count];
+    if !read(at, &mut bytes) {
+        return format!("{at:#x} unreadable");
+    }
+    let rows: Vec<String> = bytes.chunks(16).enumerate().map(|(k, row)| {
+        let words: Vec<String> = row.chunks(8).map(|w| { let mut b = [0u8; 8]; b[..w.len()].copy_from_slice(w); format!("{:016x}", u64::from_le_bytes(b)) }).collect();
+        format!("  +{:03x}: {}", k * 16, words.join(" "))
+    }).collect();
+    format!("{at:#x}\n{}", rows.join("\n"))
 }
 
 /// The thread's instruction and stack pointers, read while it is held (nothing that can lock in between).

@@ -53,7 +53,6 @@ fn wrote(buffer: usize, len: usize) {
 /// # Safety
 /// `at` must be the game's buffer, valid for `n` bytes.
 unsafe fn store(at: *mut u8, src: Option<&[u8]>, value: u8, n: usize) {
-    const PAGE: usize = 64 << 10;
     if memory::pages::window(at as u64).is_none() {
         // SAFETY: as the caller promises.
         unsafe {
@@ -64,23 +63,8 @@ unsafe fn store(at: *mut u8, src: Option<&[u8]>, value: u8, n: usize) {
         }
         return;
     }
-    let mut done = 0;
-    while done < n {
-        let a = at as usize + done;
-        let k = (PAGE - a % PAGE).min(n - done);
-        if let Some(p) = memory::resolve(a as u64) {
-            // SAFETY: the page mapped at `a`, `k` bytes of it.
-            unsafe {
-                match src {
-                    Some(s) => std::ptr::copy_nonoverlapping(s[done..].as_ptr(), p as *mut u8, k),
-                    None => std::ptr::write_bytes(p as *mut u8, value, k),
-                }
-            }
-        } else {
-            base::log::once(&format!("movie page {:#x}", a >> 16), &format!("movies: no page mapped at {a:#x}: {k} bytes of a plane not written"));
-        }
-        memory::pages::wrote(a as u64, k as u64);
-        done += k;
+    if !memory::pages::store_at(at as u64, src, value, n) {
+        base::log::once(&format!("movie page {:#x}", at as usize >> 16), &format!("movies: a page under {:#x} is not mapped: part of {n} bytes of a plane not written", at as usize));
     }
 }
 
